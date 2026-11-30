@@ -2,7 +2,9 @@ package config
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -707,10 +709,44 @@ func (c *Config) Save(projectRoot string) error {
 		return fmt.Errorf("failed to marshal config: %w", err)
 	}
 
+	// A running watcher saves while searches and other processes read the
+	// file. os.WriteFile truncates first, so a concurrent reader could see an
+	// empty or partial config; replace it in one rename instead. Follow a
+	// symlinked config.yaml so a shared config file stays shared.
 	configPath := GetConfigPath(projectRoot)
-	if err := os.WriteFile(configPath, data, 0600); err != nil {
+	target, err := filepath.EvalSymlinks(configPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		target = configPath
+	} else if err != nil {
+		return fmt.Errorf("failed to resolve config file: %w", err)
+	}
+
+	tmp, err := os.CreateTemp(filepath.Dir(target), filepath.Base(target)+".tmp-*")
+	if err != nil {
+		return fmt.Errorf("failed to create config temp file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
 		return fmt.Errorf("failed to write config file: %w", err)
 	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("failed to sync config file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("failed to close config file: %w", err)
+	}
+	if err := fileutil.ReplaceFileAtomically(tmpPath, target); err != nil {
+		return fmt.Errorf("failed to replace config file: %w", err)
+	}
+	cleanup = false
 
 	return nil
 }
