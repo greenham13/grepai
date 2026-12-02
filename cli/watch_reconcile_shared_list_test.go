@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"github.com/yoanbernabeu/grepai/indexer"
 	"os"
 	"path/filepath"
 	"testing"
@@ -41,10 +42,10 @@ func TestReconciliationStartupQueueListsSharedStoreOnce(t *testing.T) {
 	list := newSharedDocumentList(st)
 	var walks int
 	runStartupReconciliation(ctx, projects, 0, 0,
-		workspaceReconciliationSkipperWithList(list),
-		func(ctx context.Context, r *workspaceProjectRuntime) error {
+		workspaceReconciliationPlannerWithList(list),
+		func(ctx context.Context, r *workspaceProjectRuntime, plan indexer.StartupPlan) error {
 			walks++
-			return workspaceReconciliationWalker(list)(ctx, r)
+			return workspaceReconciliationWalker(list)(ctx, r, plan)
 		})
 	if walks != len(projects) {
 		t.Fatalf("walks=%d want %d", walks, len(projects))

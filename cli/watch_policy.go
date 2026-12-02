@@ -86,8 +86,8 @@ func compactSparseSymbolStore(ctx context.Context, symbols *trace.GOBSymbolStore
 	}
 }
 
-func policyWalk(fence *watchMutationFence, walk func(context.Context, *workspaceProjectRuntime) error) func(context.Context, *workspaceProjectRuntime) error {
-	return func(ctx context.Context, r *workspaceProjectRuntime) error {
-		return reportPolicyWalkError(fence, r.project.Path, walk(ctx, r))
+func policyWalk(fence *watchMutationFence, walk func(context.Context, *workspaceProjectRuntime, indexer.StartupPlan) error) func(context.Context, *workspaceProjectRuntime, indexer.StartupPlan) error {
+	return func(ctx context.Context, r *workspaceProjectRuntime, plan indexer.StartupPlan) error {
+		return reportPolicyWalkError(fence, r.project.Path, walk(ctx, r, plan))
 	}
 }

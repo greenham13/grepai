@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"time"
 
@@ -34,6 +35,19 @@ type scanSnapshot struct {
 	onMutation func()
 	lastSave   time.Time
 	gitState   GitScanState
+	// gitDirty is the receipt's journal: paths git reported dirty at the
+	// receipt's scan plus every path a live event changed since. A later
+	// start rechecks exactly these (porcelain names paths, not contents, and
+	// a live edit reverted while no watcher ran leaves git clean).
+	gitDirty map[string]struct{}
+	// onDisk is false until the file exists, so a completed scan that changed
+	// nothing (an empty or unchanged project) still writes it once.
+	onDisk bool
+}
+
+// scanSnapshotMeta is the optional third gob value; older files end before it.
+type scanSnapshotMeta struct {
+	GitDirty []string
 }
 
 func loadScanSnapshot(root string) *scanSnapshot {
@@ -53,9 +67,29 @@ func loadScanSnapshot(root string) *scanSnapshot {
 	if entries != nil {
 		s.entries = entries
 	}
-	if err := decoder.Decode(&s.gitState); err != nil && !errors.Is(err, io.EOF) {
-		log.Printf("Ignoring git scan state %s: %v", s.path, err)
+	s.onDisk = true
+	if err := decoder.Decode(&s.gitState); err != nil {
+		if !errors.Is(err, io.EOF) {
+			log.Printf("Ignoring git scan state %s: %v", s.path, err)
+		}
 		s.gitState = GitScanState{}
+		return s
+	}
+	var meta scanSnapshotMeta
+	if err := decoder.Decode(&meta); err != nil {
+		// A receipt without its dirty list cannot say which paths to recheck.
+		if !s.gitState.Clean && !s.gitState.NonGit {
+			s.gitState = GitScanState{}
+		}
+		if !errors.Is(err, io.EOF) {
+			log.Printf("Ignoring git scan state %s: %v", s.path, err)
+			s.gitState = GitScanState{}
+		}
+		return s
+	}
+	s.gitDirty = make(map[string]struct{}, len(meta.GitDirty))
+	for _, p := range meta.GitDirty {
+		s.gitDirty[p] = struct{}{}
 	}
 	return s
 }
@@ -96,7 +130,7 @@ func (s *scanSnapshot) record(file FileInfo, chunks int) {
 	defer s.mu.Unlock()
 	entry := scanSnapshotEntry{ModTime: file.ModTimeNano, Size: file.Size, Hash: file.Hash, Chunks: chunks}
 	if old, ok := s.entries[file.Path]; !ok || old != entry {
-		s.gitState = GitScanState{}
+		s.journal(file.Path)
 		s.entries[file.Path] = entry
 		s.markDirty()
 	}
@@ -109,10 +143,35 @@ func (s *scanSnapshot) remove(path string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, ok := s.entries[path]; ok {
-		s.gitState = GitScanState{}
+		s.journal(path)
 		delete(s.entries, path)
 		s.markDirty()
 	}
+}
+
+// journal keeps a git receipt valid across a live change by adding the path
+// to the receipt's recheck list. A non-git receipt has nothing to recheck
+// against, so the live change is simply part of the saved state.
+func (s *scanSnapshot) journal(path string) {
+	if s.gitState.HEAD == "" {
+		if !s.gitState.NonGit {
+			s.gitState, s.gitDirty = GitScanState{}, nil
+		}
+		return
+	}
+	if s.gitDirty == nil {
+		s.gitDirty = make(map[string]struct{})
+	}
+	s.gitDirty[path] = struct{}{}
+}
+
+func (s *scanSnapshot) dirtyList() []string {
+	list := make([]string, 0, len(s.gitDirty))
+	for p := range s.gitDirty {
+		list = append(list, p)
+	}
+	sort.Strings(list)
+	return list
 }
 
 // Reconcile even partially rebuilt stores, using the existing ListDocuments call.
@@ -124,7 +183,7 @@ func (s *scanSnapshot) reconcile(documents map[string]bool) {
 	}
 	for path := range s.entries {
 		if !documents[path] {
-			s.gitState = GitScanState{}
+			s.gitState, s.gitDirty = GitScanState{}, nil
 			delete(s.entries, path)
 			s.markDirty()
 		}
@@ -162,6 +221,10 @@ func (s *scanSnapshot) save(force bool, beforeSave ...func() error) error {
 		_ = f.Close()
 		return err
 	}
+	if err := encoder.Encode(scanSnapshotMeta{GitDirty: s.dirtyList()}); err != nil {
+		_ = f.Close()
+		return err
+	}
 	if err := f.Sync(); err != nil {
 		_ = f.Close()
 		return err
@@ -173,6 +236,7 @@ func (s *scanSnapshot) save(force bool, beforeSave ...func() error) error {
 		return err
 	}
 	s.dirty = false
+	s.onDisk = true
 	s.lastSave = time.Now()
 	return nil
 }
@@ -187,4 +251,20 @@ func (idx *Indexer) PersistScanSnapshot(ctx context.Context, force bool) error {
 		return fmt.Errorf("persist scan snapshot: %w", err)
 	}
 	return nil
+}
+
+// WriteScanSnapshot persists the snapshot after a completed scan, writing the
+// file even when the scan changed nothing but no file exists yet: without it
+// an empty project logs "Starting without scan snapshot" and walks on every
+// start.
+func (idx *Indexer) WriteScanSnapshot(ctx context.Context) error {
+	if idx == nil || idx.snapshot == nil {
+		return nil
+	}
+	idx.snapshot.mu.Lock()
+	if !idx.snapshot.onDisk {
+		idx.snapshot.dirty = true
+	}
+	idx.snapshot.mu.Unlock()
+	return idx.PersistScanSnapshot(ctx, true)
 }

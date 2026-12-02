@@ -104,6 +104,7 @@ func init() {
 }
 
 func runWatch(cmd *cobra.Command, args []string) error {
+	limitWatchProcs()
 	// Validate mutually exclusive flags
 	activeFlags := 0
 	if watchBackground {
@@ -3126,7 +3127,9 @@ func initializeWorkspaceRuntime(ctx context.Context, ws *config.Workspace, proje
 		}
 	}
 
-	ignoreMatcher, err := indexer.NewIgnoreMatcher(project.Path, projectCfg.Ignore, projectCfg.ExternalGitignore)
+	// Saved rule files: no tree walk on restart. The startup plan refreshes
+	// them when git reports a changed .gitignore or .grepaiignore.
+	ignoreMatcher, err := indexer.NewSavedIgnoreMatcher(project.Path, projectCfg.Ignore, projectCfg.ExternalGitignore)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to initialize ignore matcher: %w", err)
 	}

@@ -68,8 +68,10 @@ func TestReconciliationLiveEventsDuringGrace(t *testing.T) {
 	var walks atomic.Int32
 	queued := startWatchMutationWorker(ctx, fence, func(ctx context.Context) {
 		runStartupReconciliation(ctx, []*workspaceProjectRuntime{r}, time.Hour, 0,
-			func(context.Context, *workspaceProjectRuntime) (string, bool) { return "", false },
-			func(context.Context, *workspaceProjectRuntime) error { walks.Add(1); return nil })
+			func(context.Context, *workspaceProjectRuntime) indexer.StartupPlan {
+				return indexer.StartupPlan{Kind: indexer.StartupFull}
+			},
+			func(context.Context, *workspaceProjectRuntime, indexer.StartupPlan) error { walks.Add(1); return nil })
 	})
 	defer func() { cancel(); <-queued.done }()
 	awaitWatchTestSignal(t, queued.started, "queue start")
@@ -137,8 +139,10 @@ func TestReconciliationPacedSequentialWalks(t *testing.T) {
 	go func() {
 		defer close(done)
 		runStartupReconciliation(ctx, projects, 0, pace,
-			func(context.Context, *workspaceProjectRuntime) (string, bool) { return "", false },
-			func(ctx context.Context, r *workspaceProjectRuntime) error {
+			func(context.Context, *workspaceProjectRuntime) indexer.StartupPlan {
+				return indexer.StartupPlan{Kind: indexer.StartupFull}
+			},
+			func(ctx context.Context, r *workspaceProjectRuntime, plan indexer.StartupPlan) error {
 				if active.Add(1) != 1 {
 					t.Error("walks overlap")
 				}
@@ -323,9 +327,9 @@ func TestReconciliationSharedDocumentSnapshot(t *testing.T) {
 				st.listErr = errors.New("store down")
 			}
 			st.lists = 0
-			skip := workspaceReconciliationSkipper(st)
-			_, skippedOne := skip(ctx, one)
-			_, skippedTwo := skip(ctx, two)
+			plan := workspaceReconciliationPlanner(st)
+			skippedOne := plan(ctx, one).Kind == indexer.StartupSkip
+			skippedTwo := plan(ctx, two).Kind == indexer.StartupSkip
 			if st.lists != 1 {
 				t.Fatalf("shared document reads=%d want 1", st.lists)
 			}
@@ -339,8 +343,13 @@ func TestReconciliationSharedDocumentSnapshot(t *testing.T) {
 func TestReconciliationFailedWalkKeepsQueueMoving(t *testing.T) {
 	var calls int
 	runStartupReconciliation(context.Background(), []*workspaceProjectRuntime{{}, {}}, 0, 0,
-		func(context.Context, *workspaceProjectRuntime) (string, bool) { return "", false },
-		func(context.Context, *workspaceProjectRuntime) error { calls++; return errors.New("store down") })
+		func(context.Context, *workspaceProjectRuntime) indexer.StartupPlan {
+			return indexer.StartupPlan{Kind: indexer.StartupFull}
+		},
+		func(context.Context, *workspaceProjectRuntime, indexer.StartupPlan) error {
+			calls++
+			return errors.New("store down")
+		})
 	if calls != 2 {
 		t.Fatalf("walks=%d", calls)
 	}

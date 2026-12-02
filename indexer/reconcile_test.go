@@ -50,6 +50,9 @@ func gitReconcileFixtureFiles(t *testing.T, files map[string]string) (*Indexer, 
 	runSnapshotGit(t, root, "config", "user.email", "test@example.com")
 	runSnapshotGit(t, root, "config", "user.name", "Test")
 	for name, text := range files {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(root, name)), 0755); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.WriteFile(filepath.Join(root, name), []byte(text), 0644); err != nil {
 			t.Fatal(err)
 		}
@@ -77,7 +80,7 @@ func runGitReconcile(t *testing.T, idx *Indexer) bool {
 	if _, skip := idx.CanSkipReconciliation(ctx); skip {
 		return false
 	}
-	before, _ := ReadGitScanState(ctx, idx.root)
+	before := ReadScanStart(ctx, idx.root)
 	if _, err := idx.Reconcile(ctx, func(run func() error) error { return run() }, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -275,7 +278,7 @@ func TestReconcileGitFastPath(t *testing.T) {
 }
 
 func TestReconcileGitFastPathInvalidation(t *testing.T) {
-	for _, change := range []string{"empty-store", "partial-store", "index-stat", "scope", "missing-git", "changed-during-scan"} {
+	for _, change := range []string{"empty-store", "partial-store", "scope", "missing-git", "changed-during-scan"} {
 		t.Run(change, func(t *testing.T) {
 			idx, st, _ := gitReconcileFixture(t)
 			runGitReconcile(t, idx)
@@ -284,12 +287,6 @@ func TestReconcileGitFastPathInvalidation(t *testing.T) {
 				st.documents = map[string]store.Document{}
 			case "partial-store":
 				delete(st.documents, "main.go")
-			case "index-stat":
-				path := filepath.Join(idx.root, ".git", "index")
-				stamp := time.Now().Add(time.Hour)
-				if err := os.Chtimes(path, stamp, stamp); err != nil {
-					t.Fatal(err)
-				}
 			case "scope":
 				idx.SetReconciliationScope("changed chunk size")
 			case "missing-git":
@@ -314,7 +311,25 @@ func TestReconcileGitFastPathInvalidation(t *testing.T) {
 	}
 }
 
-func TestReconcileNonGitAlwaysWalks(t *testing.T) {
+// git rewrites .git/index on many read-only commands (status refreshes stat
+// data). With HEAD and porcelain unchanged no work-tree content changed, so
+// an index stat change alone must not force a walk.
+func TestReconcileGitIndexStatChangeStillSkips(t *testing.T) {
+	idx, _, _ := gitReconcileFixture(t)
+	runGitReconcile(t, idx)
+	path := filepath.Join(idx.root, ".git", "index")
+	stamp := time.Now().Add(time.Hour)
+	if err := os.Chtimes(path, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := idx.CanSkipReconciliation(context.Background()); !ok {
+		t.Fatal("index stat change forced a walk")
+	}
+}
+
+// A root that is not a git work tree gets a receipt from its completed scan;
+// the next start trusts the saved snapshot instead of walking again.
+func TestReconcileNonGitSecondStartIsFree(t *testing.T) {
 	idx, _, _ := snapshotFixture(t)
 	var calls int
 	idx.scanMetadata = func(ctx context.Context) ([]FileMeta, []string, error) {
@@ -323,8 +338,8 @@ func TestReconcileNonGitAlwaysWalks(t *testing.T) {
 	}
 	runGitReconcile(t, idx)
 	runGitReconcile(t, idx)
-	if calls != 2 {
-		t.Fatalf("walks=%d", calls)
+	if calls != 1 {
+		t.Fatalf("walks=%d want 1", calls)
 	}
 }
 

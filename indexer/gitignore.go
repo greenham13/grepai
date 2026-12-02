@@ -4,9 +4,11 @@ import (
 	"bufio"
 	"log"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	ignore "github.com/sabhiram/go-gitignore"
 )
@@ -62,17 +64,68 @@ type IgnoreMatcher struct {
 
 	hardDirMu    sync.Mutex
 	hardDirCache map[string]bool
+
+	// rulesMu guards the compiled rule files, which a startup refresh can
+	// replace while the watcher and scanner evaluate paths.
+	rulesMu           sync.RWMutex
+	files             []IgnoreFileRecord
+	externalGitignore string
 }
 
 func NewIgnoreMatcher(projectRoot string, extraIgnore []string, externalGitignore string) (*IgnoreMatcher, error) {
+	m, err := newIgnoreMatcherBase(projectRoot, extraIgnore, externalGitignore)
+	if err != nil {
+		return nil, err
+	}
+	records, err := m.discoverIgnoreFiles()
+	if err != nil {
+		return nil, err
+	}
+	if err := m.setFiles(records); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+// NewSavedIgnoreMatcher builds the matcher from the rule files saved by the
+// previous watcher, so a restart does not walk the project. Only a caller
+// that validates the saved rules against git (the workspace startup plan,
+// which refreshes them when git reports a changed rule file) may use it.
+func NewSavedIgnoreMatcher(projectRoot string, extraIgnore []string, externalGitignore string) (*IgnoreMatcher, error) {
+	m, err := newIgnoreMatcherBase(projectRoot, extraIgnore, externalGitignore)
+	if err != nil {
+		return nil, err
+	}
+	key := m.manifestKey()
+	if records, ok := loadIgnoreManifest(projectRoot, key); ok {
+		if err := m.setFiles(records); err != nil {
+			return nil, err
+		}
+		return m, nil
+	}
+	records, err := m.discoverIgnoreFiles()
+	if err != nil {
+		return nil, err
+	}
+	if err := m.setFiles(records); err != nil {
+		return nil, err
+	}
+	if err := saveIgnoreManifest(projectRoot, key, records); err != nil {
+		log.Printf("Warning: could not save ignore-file manifest for %s: %v", projectRoot, err)
+	}
+	return m, nil
+}
+
+func newIgnoreMatcherBase(projectRoot string, extraIgnore []string, externalGitignore string) (*IgnoreMatcher, error) {
 	policy, policyErr := newPathPolicy(projectRoot)
 	if policyErr != nil {
 		return nil, policyErr
 	}
 	m := &IgnoreMatcher{
-		policy:      policy,
-		projectRoot: projectRoot,
-		extraDirs:   extraIgnore,
+		policy:            policy,
+		projectRoot:       projectRoot,
+		extraDirs:         extraIgnore,
+		externalGitignore: externalGitignore,
 	}
 
 	// Load external gitignore file if specified
@@ -87,18 +140,25 @@ func NewIgnoreMatcher(projectRoot string, extraIgnore []string, externalGitignor
 			}
 		} else {
 			m.externalMatcher = gi
-			m.nestedMatchers = append(m.nestedMatchers, nestedMatcher{
-				matcher: gi,
-				baseDir: "", // External gitignore applies from root
-			})
 		}
 	}
 
 	if len(extraIgnore) > 0 {
 		m.extraMatcher = ignore.CompileIgnoreLines(extraIgnore...)
 	}
+	return m, nil
+}
 
-	// Walk the project to find all .gitignore and .grepaiignore files
+// ignoreFileWalks counts full-tree rule-file walks; tests assert restarts do none.
+var ignoreFileWalks atomic.Int64
+
+// walkIgnoreFiles is the full-tree discovery used only when git cannot list
+// the rule files (not a repository) or a .grepaiignore negation can re-include
+// gitignored folders whose own rule files git does not list.
+func (m *IgnoreMatcher) walkIgnoreFiles() ([]IgnoreFileRecord, error) {
+	ignoreFileWalks.Add(1)
+	projectRoot := m.projectRoot
+	var records []IgnoreFileRecord
 	err := filepath.Walk(projectRoot, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			if path != projectRoot && os.IsNotExist(err) {
@@ -125,101 +185,127 @@ func NewIgnoreMatcher(projectRoot string, extraIgnore []string, externalGitignor
 			return nil
 		}
 
-		// Skip directories that should be ignored by default
 		if info.IsDir() {
-			base := filepath.Base(path)
-			for _, dir := range extraIgnore {
-				if base == dir {
-					return filepath.SkipDir
-				}
-			}
-			// Wildcard config entries ("*-worktree-*") prune too, so rule
-			// files inside an excluded folder are never loaded.
-			if m.extraMatcher != nil && path != projectRoot {
-				if rel, relErr := filepath.Rel(projectRoot, path); relErr == nil {
-					rel = filepath.ToSlash(rel)
-					if m.extraMatcher.MatchesPath(rel) || m.extraMatcher.MatchesPath(rel+"/") {
-						return filepath.SkipDir
-					}
-				}
+			if path != projectRoot && m.configPrunesDir(filepath.ToSlash(rel)) {
+				return filepath.SkipDir
 			}
 			return nil
 		}
 
 		baseName := filepath.Base(path)
-
-		// Process .gitignore files
-		if baseName == ".gitignore" {
-			gi, err := ignore.CompileIgnoreFile(path)
-			if err != nil {
-				return nil // Skip invalid .gitignore files
-			}
-
-			relPath, err := filepath.Rel(projectRoot, filepath.Dir(path))
-			if err != nil {
-				return nil
-			}
-			if relPath == "." {
-				relPath = ""
-			}
-
-			m.nestedMatchers = append(m.nestedMatchers, nestedMatcher{
-				matcher: gi,
-				baseDir: relPath,
-			})
+		if baseName != ".gitignore" && baseName != ".grepaiignore" {
+			return nil
 		}
-
-		// Process .grepaiignore files
-		if baseName == ".grepaiignore" {
-			gm, hasNegations, err := compileGrepaiIgnoreFile(path)
-			if err != nil {
-				return nil // Skip invalid .grepaiignore files
-			}
-
-			relPath, err := filepath.Rel(projectRoot, filepath.Dir(path))
-			if err != nil {
-				return nil
-			}
-			if relPath == "." {
-				relPath = ""
-			}
-
-			gm.baseDir = relPath
-			m.grepaiMatchers = append(m.grepaiMatchers, gm)
-			if hasNegations {
-				m.hasGrepaiNegations = true
-				if relPath == "" {
-					m.hasRootNegations = true
-				}
-			}
+		content, err := os.ReadFile(path)
+		if err != nil {
+			return nil // Skip unreadable rule files, as before
 		}
-
+		records = append(records, IgnoreFileRecord{Path: filepath.ToSlash(rel), Content: content})
 		return nil
 	})
-
 	if err != nil {
 		return nil, err
 	}
+	return records, nil
+}
 
-	// Add extra ignore patterns as a root-level matcher
-	if len(extraIgnore) > 0 {
-		gi := ignore.CompileIgnoreLines(extraIgnore...)
-		m.nestedMatchers = append(m.nestedMatchers, nestedMatcher{
-			matcher: gi,
-			baseDir: "",
-		})
-	}
-
-	for i := range m.grepaiMatchers {
-		if m.grepaiMatchers[i].baseDir == "" {
-			m.rootGrepai = &m.grepaiMatchers[i]
+// configPrunesDir reports whether config ignore entries prune a folder from
+// rule-file discovery: an exact base-name entry or a wildcard entry
+// ("*-worktree-*"), so rule files inside an excluded folder are never loaded.
+func (m *IgnoreMatcher) configPrunesDir(rel string) bool {
+	base := path.Base(rel)
+	for _, dir := range m.extraDirs {
+		if base == dir {
+			return true
 		}
 	}
+	return m.extraMatcher != nil && (m.extraMatcher.MatchesPath(rel) || m.extraMatcher.MatchesPath(rel+"/"))
+}
 
-	return m, nil
+// setFiles replaces the compiled rule files. Policy-excluded folders are
+// filtered here so a dynamic policy applies to saved records too.
+func (m *IgnoreMatcher) setFiles(records []IgnoreFileRecord) error {
+	var nested []nestedMatcher
+	var grepai []grepaiMatcher
+	var kept []IgnoreFileRecord
+	hasNegations, hasRootNegations := false, false
+	if m.externalMatcher != nil {
+		nested = append(nested, nestedMatcher{matcher: m.externalMatcher, baseDir: ""})
+	}
+	for _, record := range records {
+		rel := filepath.FromSlash(record.Path)
+		skip, err := m.ruleFileExcluded(rel)
+		if err != nil {
+			return err
+		}
+		if skip {
+			continue
+		}
+		kept = append(kept, record)
+		baseDir := filepath.Dir(rel)
+		if baseDir == "." {
+			baseDir = ""
+		}
+		switch filepath.Base(rel) {
+		case ".gitignore":
+			nested = append(nested, nestedMatcher{matcher: ignore.CompileIgnoreLines(strings.Split(string(record.Content), "\n")...), baseDir: baseDir})
+		case ".grepaiignore":
+			gm, negations := compileGrepaiIgnoreContent(record.Content)
+			gm.baseDir = baseDir
+			grepai = append(grepai, gm)
+			if negations {
+				hasNegations = true
+				if baseDir == "" {
+					hasRootNegations = true
+				}
+			}
+		}
+	}
+	if len(m.extraDirs) > 0 {
+		nested = append(nested, nestedMatcher{matcher: ignore.CompileIgnoreLines(m.extraDirs...), baseDir: ""})
+	}
+	var root *grepaiMatcher
+	for i := range grepai {
+		if grepai[i].baseDir == "" {
+			root = &grepai[i]
+		}
+	}
+	m.rulesMu.Lock()
+	defer m.rulesMu.Unlock()
+	m.nestedMatchers = nested
+	m.grepaiMatchers = grepai
+	m.rootGrepai = root
+	m.hasGrepaiNegations = hasNegations
+	m.hasRootNegations = hasRootNegations
+	m.files = kept
+	m.hardDirMu.Lock()
+	m.hardDirCache = nil
+	m.hardDirMu.Unlock()
+	return nil
+}
+
+// ruleFileExcluded applies the walk's pruning to a listed rule file: policy
+// exclusion of the file or any parent, and config pruning of any parent.
+func (m *IgnoreMatcher) ruleFileExcluded(rel string) (bool, error) {
+	for dir := rel; dir != "." && dir != string(filepath.Separator) && dir != ""; dir = filepath.Dir(dir) {
+		excluded, err := m.policyExcluded(dir)
+		if err != nil || excluded {
+			return excluded, err
+		}
+		if dir != rel && m.configPrunesDir(filepath.ToSlash(dir)) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (m *IgnoreMatcher) shouldIgnore(path string) bool {
+	m.rulesMu.RLock()
+	defer m.rulesMu.RUnlock()
+	return m.shouldIgnoreLocked(path)
+}
+
+func (m *IgnoreMatcher) shouldIgnoreLocked(path string) bool {
 	// The root directory itself ("." from filepath.Rel) must never be ignored.
 	// Patterns like ".*/" would otherwise match "." and cause the entire
 	// directory tree to be skipped.
@@ -256,7 +342,9 @@ func (m *IgnoreMatcher) shouldIgnore(path string) bool {
 // If .grepaiignore has negation patterns, we must descend into ignored directories
 // because individual files inside may be re-included.
 func (m *IgnoreMatcher) shouldSkipDir(path string) bool {
-	if !m.shouldIgnore(path) {
+	m.rulesMu.RLock()
+	defer m.rulesMu.RUnlock()
+	if !m.shouldIgnoreLocked(path) {
 		return false // Not ignored, don't skip
 	}
 
@@ -471,7 +559,11 @@ func compileGrepaiIgnoreFile(path string) (grepaiMatcher, bool, error) {
 	if err != nil {
 		return grepaiMatcher{}, false, err
 	}
+	gm, negations := compileGrepaiIgnoreContent(content)
+	return gm, negations, nil
+}
 
+func compileGrepaiIgnoreContent(content []byte) (grepaiMatcher, bool) {
 	lines := strings.Split(string(content), "\n")
 	fullLines := make([]string, 0, len(lines))
 	anyLines := make([]string, 0, len(lines))
@@ -493,13 +585,10 @@ func compileGrepaiIgnoreFile(path string) (grepaiMatcher, bool, error) {
 		}
 	}
 
-	fullMatcher := ignore.CompileIgnoreLines(fullLines...)
-	anyMatcher := ignore.CompileIgnoreLines(anyLines...)
-
 	return grepaiMatcher{
-		full: fullMatcher,
-		any:  anyMatcher,
-	}, hasNegations, nil
+		full: ignore.CompileIgnoreLines(fullLines...),
+		any:  ignore.CompileIgnoreLines(anyLines...),
+	}, hasNegations
 }
 
 // AddToGitignore appends a pattern to .gitignore if not already present
