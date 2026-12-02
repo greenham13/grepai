@@ -310,3 +310,13 @@ func (idx *Indexer) CanSkipReconciliation(ctx context.Context) (string, bool) {
 	plan := idx.PlanStartupReconcile(ctx, nil)
 	return plan.HEAD, plan.Kind == StartupSkip
 }
+
+// IndexedFileCount is the number of files the scan snapshot holds.
+func (idx *Indexer) IndexedFileCount() int {
+	if idx == nil || idx.snapshot == nil {
+		return 0
+	}
+	idx.snapshot.mu.Lock()
+	defer idx.snapshot.mu.Unlock()
+	return len(idx.snapshot.entries)
+}

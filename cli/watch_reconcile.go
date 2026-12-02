@@ -176,7 +176,10 @@ func runStartupReconciliation(ctx context.Context, projects []*workspaceProjectR
 			fullQueue = append(fullQueue, queued{project, p})
 		}
 	}
-	log.Printf("reconciliation queued: %d project(s) need a walk, %d check only changed paths, %d skipped via saved state", len(fullQueue), len(pathsQueue), skipped)
+	// Pumpkin's runtime parses this exact line and counts one "Initial scan
+	// complete" per queued project, so path-only checks count as queued.
+	log.Printf("reconciliation queued: %d project(s) need a walk, %d skipped via git state", len(fullQueue)+len(pathsQueue), skipped)
+	log.Printf("reconciliation plan: %d full walk(s), %d changed-path check(s)", len(fullQueue), len(pathsQueue))
 	for _, q := range pathsQueue {
 		if ctx.Err() != nil {
 			return
@@ -333,7 +336,7 @@ func reconcileWorkspaceProjectWithDocuments(ctx context.Context, r *workspacePro
 	if err != nil {
 		return err
 	}
-	return r.finishReconcile(ctx, before, stats, true, "Initial scan complete")
+	return r.finishReconcile(ctx, before, stats, true)
 }
 
 // reconcileWorkspaceProjectPaths checks only the paths the startup plan
@@ -345,7 +348,8 @@ func reconcileWorkspaceProjectPaths(ctx context.Context, r *workspaceProjectRunt
 	if err != nil {
 		return err
 	}
-	return r.finishReconcile(ctx, before, stats, false, fmt.Sprintf("Changed-path check complete (%d path(s))", len(paths)))
+	log.Printf("[%s] checking %d changed path(s)", r.project.Name, len(paths))
+	return r.finishReconcile(ctx, before, stats, false)
 }
 
 // reconcileSymbols keeps the symbol store in step with each reconciled file.
@@ -385,7 +389,7 @@ func (r *workspaceProjectRuntime) reconcileSymbols(ctx context.Context) func(str
 // finishReconcile persists stores and, when every file succeeded, writes the
 // receipt. fullScope also re-checks every symbol-indexed file against the
 // scan rules; a path-only check leaves the rules unchanged by construction.
-func (r *workspaceProjectRuntime) finishReconcile(ctx context.Context, before indexer.GitScanState, stats *indexer.IndexStats, fullScope bool, label string) error {
+func (r *workspaceProjectRuntime) finishReconcile(ctx context.Context, before indexer.GitScanState, stats *indexer.IndexStats, fullScope bool) error {
 	apply := func(run func() error) error { return r.applyReconcile(ctx, run) }
 	changed := stats.FilesIndexed > 0 || stats.ChunksCreated > 0 || stats.FilesRemoved > 0
 	err := apply(func() error {
@@ -424,7 +428,13 @@ func (r *workspaceProjectRuntime) finishReconcile(ctx context.Context, before in
 			return err
 		}
 	}
-	log.Printf("[%s] %s: %d files indexed, %d chunks created, %d files removed, %d skipped, %d failed (took %s)",
-		r.project.Name, label, stats.FilesIndexed, stats.ChunksCreated, stats.FilesRemoved, stats.FilesSkipped, stats.FilesFailed, stats.Duration.Round(time.Millisecond))
+	// Pumpkin reads indexed + skipped as the project's file count, so a
+	// path-only check reports every other indexed file as unchanged.
+	skipped := stats.FilesSkipped
+	if !fullScope {
+		skipped = max(0, r.idx.IndexedFileCount()-stats.FilesIndexed)
+	}
+	log.Printf("[%s] Initial scan complete: %d files indexed, %d chunks created, %d files removed, %d skipped, %d failed (took %s)",
+		r.project.Name, stats.FilesIndexed, stats.ChunksCreated, stats.FilesRemoved, skipped, stats.FilesFailed, stats.Duration.Round(time.Millisecond))
 	return nil
 }

@@ -550,19 +550,10 @@ func matcherRelPath(normalizedPath, baseDir string) string {
 	return "" // Path is outside this matcher's scope
 }
 
-// compileGrepaiIgnoreFile reads a .grepaiignore file and compiles two matchers:
+// compileGrepaiIgnoreContent compiles one .grepaiignore into two matchers:
 // - full: uses original patterns (with negations) for the actual decision
 // - any: uses all patterns converted to positive for detecting if the file has an opinion
 // Also returns whether the file contains any negation patterns.
-func compileGrepaiIgnoreFile(path string) (grepaiMatcher, bool, error) {
-	content, err := os.ReadFile(path)
-	if err != nil {
-		return grepaiMatcher{}, false, err
-	}
-	gm, negations := compileGrepaiIgnoreContent(content)
-	return gm, negations, nil
-}
-
 func compileGrepaiIgnoreContent(content []byte) (grepaiMatcher, bool) {
 	lines := strings.Split(string(content), "\n")
 	fullLines := make([]string, 0, len(lines))
