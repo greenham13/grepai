@@ -7,8 +7,13 @@ import (
 	"github.com/yoanbernabeu/grepai/config"
 )
 
-// LoadWorkspaceSymbolStores loads GOBSymbolStores for workspace projects.
-// If projectName is non-empty, only that project's store is loaded.
+// LoadWorkspaceSymbolStores returns symbol stores for workspace projects.
+// If projectName is non-empty, only that project's store is returned.
+//
+// The stores are lazy: each reads its index on first use, and a load error
+// is returned by that call. Callers that visit the stores in turn release
+// each one with ReleaseSymbolStore before the next, so a workspace query
+// holds one project's index at a time instead of every project's at once.
 func LoadWorkspaceSymbolStores(ctx context.Context, workspaceName, projectName string) ([]SymbolStore, error) {
 	wsCfg, err := config.LoadWorkspaceConfig()
 	if err != nil {
@@ -42,15 +47,17 @@ func LoadWorkspaceSymbolStores(ctx context.Context, workspaceName, projectName s
 
 	stores := make([]SymbolStore, 0, len(projects))
 	for _, p := range projects {
-		ss := NewGOBSymbolStore(config.GetSymbolIndexPath(p.Path))
-		if err := ss.Load(ctx); err != nil {
-			ss.Close()
-			CloseSymbolStores(stores)
-			return nil, fmt.Errorf("failed to load symbol index for project %s: %w", p.Name, err)
-		}
-		stores = append(stores, ss)
+		stores = append(stores, NewLazyGOBSymbolStore(config.GetSymbolIndexPath(p.Path), false))
 	}
 	return stores, nil
+}
+
+// ReleaseSymbolStore drops the in-memory index of a lazy store with nothing
+// to persist. Other stores are left alone.
+func ReleaseSymbolStore(store SymbolStore) {
+	if gob, ok := store.(*GOBSymbolStore); ok {
+		gob.ReleaseIfIdle(0)
+	}
 }
 
 // CloseSymbolStores closes all symbol stores in the slice.

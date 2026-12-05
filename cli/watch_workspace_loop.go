@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"runtime/debug"
 	"time"
 
 	"github.com/yoanbernabeu/grepai/store"
@@ -23,6 +24,8 @@ type workspaceWatchLoop struct {
 	persistence       *workspacePersistence
 	reconcileTicks    <-chan time.Time
 	reconcileStale    chan<- struct{}
+	releaseTicks      <-chan time.Time
+	symbolIdle        time.Duration
 	stopForwarders    func()
 	stopWorkers       func()
 	workers           []watchMutationWorker
@@ -76,6 +79,33 @@ func projectsWithoutLiveWatch(runtimes map[string]*workspaceProjectRuntime) []*w
 	return stale
 }
 
+// A project's symbol index stays in memory this long after its last use.
+const defaultSymbolStoreIdle = 5 * time.Minute
+
+// symbolReleaseInterval checks often enough that an index outlives its idle
+// window by at most a fifth of it, and never more than once every 5 s.
+func symbolReleaseInterval(idle time.Duration) time.Duration {
+	return max(idle/5, 5*time.Second)
+}
+
+// releaseIdleSymbolStores drops every project's symbol index that has been
+// persisted and unused for idle, and returns the freed pages to the OS.
+func releaseIdleSymbolStores(runtimes map[string]*workspaceProjectRuntime, idle time.Duration) int {
+	released := 0
+	for _, runtime := range runtimes {
+		if runtime.symbolStore != nil && runtime.symbolStore.ReleaseIfIdle(idle) {
+			released++
+		}
+	}
+	if released > 0 {
+		log.Printf("Released %d idle symbol index(es) from memory", released)
+		// A released index can be gigabytes; without this the heap pages stay
+		// mapped until the scavenger gets to them.
+		debug.FreeOSMemory()
+	}
+	return released
+}
+
 func runWorkspaceWatchLoop(l *workspaceWatchLoop) error {
 	if l.persistence == nil {
 		l.persistence = newWorkspacePersistence(30 * time.Second)
@@ -104,6 +134,8 @@ func runWorkspaceWatchLoop(l *workspaceWatchLoop) error {
 				}
 				return fatal
 			}
+		case <-l.releaseTicks:
+			releaseIdleSymbolStores(l.runtimes, l.symbolIdle)
 		case <-l.reconcileTicks:
 			select {
 			case l.reconcileStale <- struct{}{}:

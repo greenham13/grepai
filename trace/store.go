@@ -6,10 +6,12 @@ import (
 	"encoding/gob"
 	"encoding/hex"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/yoanbernabeu/grepai/internal/fileutil"
@@ -78,6 +80,15 @@ type GOBSymbolStore struct {
 	edgeCache      []CallEdge
 	edgeCacheValid bool
 
+	// A lazy store holds nothing until a method needs the index and can be
+	// released again once everything is persisted; see NewLazyGOBSymbolStore.
+	lazy          bool
+	lazyWriter    bool
+	resident      bool
+	onLoadFailure func(error)
+	lastUse       atomic.Int64
+	loads         atomic.Uint64
+
 	mu sync.RWMutex
 }
 
@@ -120,7 +131,131 @@ func NewGOBSymbolStore(indexPath string) *GOBSymbolStore {
 		constructorPersistPending: true,
 	}
 	s.resetUnlocked()
+	s.resident = true
 	return s
+}
+
+// NewLazyGOBSymbolStore creates a store that reads the index from disk on
+// the first call that needs it, and that ReleaseIfIdle can drop again. A
+// process serving many projects keeps only the ones in use in memory.
+//
+// writer marks the store of a watcher that owns the index: after a lazy load
+// it compacts a sparse base, and a load failure leaves it empty with the
+// base marked for rewrite (what a failed eager Load at startup does) and
+// reports the error to the OnLoadFailure hook. A reader store returns the
+// load error from every query instead.
+func NewLazyGOBSymbolStore(indexPath string, writer bool) *GOBSymbolStore {
+	s := NewGOBSymbolStore(indexPath)
+	s.lazy = true
+	s.lazyWriter = writer
+	s.resident = false
+	s.constructorPersistPending = false
+	return s
+}
+
+// SetLoadFailureHook installs the callback a lazy writer store calls when its
+// index could not be read. It runs under the store lock and must not call
+// back into the store.
+func (s *GOBSymbolStore) SetLoadFailureHook(hook func(error)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onLoadFailure = hook
+}
+
+// Resident reports whether the index is in memory.
+func (s *GOBSymbolStore) Resident() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.resident
+}
+
+// LoadCount is the number of lazy loads this store has done.
+func (s *GOBSymbolStore) LoadCount() uint64 {
+	return s.loads.Load()
+}
+
+func (s *GOBSymbolStore) touch() {
+	s.lastUse.Store(s.now().UnixNano())
+}
+
+// rlockResident takes the read lock with the index in memory.
+func (s *GOBSymbolStore) rlockResident() error {
+	s.touch()
+	for {
+		s.mu.RLock()
+		if s.resident {
+			return nil
+		}
+		s.mu.RUnlock()
+		s.mu.Lock()
+		err := s.ensureResidentUnlocked()
+		s.mu.Unlock()
+		if err != nil {
+			return err
+		}
+	}
+}
+
+// lockResident takes the write lock with the index in memory.
+func (s *GOBSymbolStore) lockResident() error {
+	s.touch()
+	s.mu.Lock()
+	if err := s.ensureResidentUnlocked(); err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	return nil
+}
+
+// ensureResidentUnlocked loads a lazy store's index; s.mu is held for writing.
+func (s *GOBSymbolStore) ensureResidentUnlocked() error {
+	if s.resident {
+		return nil
+	}
+	err := s.loadLocked()
+	if err != nil {
+		if !s.lazyWriter {
+			return fmt.Errorf("failed to load symbol index %s: %w", s.indexPath, err)
+		}
+		log.Printf("Warning: failed to load symbol index %s: %v; rebuilding it", s.indexPath, err)
+		s.resetUnlocked()
+		s.constructorPersistPending = true
+		s.resident = true
+		if s.onLoadFailure != nil {
+			s.onLoadFailure(err)
+		}
+		return nil
+	}
+	s.resident = true
+	s.loads.Add(1)
+	if s.lazyWriter && s.sparseUnlocked() {
+		if err := s.withDiskLockUnlocked(func() error { return s.compactUnlocked(s.now()) }); err != nil {
+			log.Printf("Warning: failed to compact symbol index %s: %v", s.indexPath, err)
+		} else {
+			log.Printf("Compacted symbol index %s: removed entries exceeded a quarter of the stored base", s.indexPath)
+		}
+	}
+	return nil
+}
+
+// ReleaseIfIdle drops a lazy store's in-memory index when it has nothing
+// left to persist and no call used it for idle. It reports whether it did.
+// The next call that needs the index reads it from disk again.
+func (s *GOBSymbolStore) ReleaseIfIdle(idle time.Duration) bool {
+	if !s.lazy {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.resident || s.constructorPersistPending || len(s.dirty) > 0 {
+		return false
+	}
+	if idle > 0 && s.now().Sub(time.Unix(0, s.lastUse.Load())) < idle {
+		return false
+	}
+	s.resetUnlocked()
+	s.resident = false
+	return true
 }
 
 func (s *GOBSymbolStore) resetUnlocked() {
@@ -152,8 +287,18 @@ func (s *GOBSymbolStore) invalidateEdgeCache() {
 
 // Load reads the index from storage.
 func (s *GOBSymbolStore) Load(ctx context.Context) (err error) {
+	s.touch()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.loadLocked(); err != nil {
+		return err
+	}
+	s.resident = true
+	return nil
+}
+
+// loadLocked reads the index under the shared disk lock; s.mu is held.
+func (s *GOBSymbolStore) loadLocked() (err error) {
 	loaded := false
 	defer func() {
 		if err == nil {
@@ -216,8 +361,11 @@ func (s *GOBSymbolStore) loadUnlocked() (bool, error) {
 }
 
 // applyBaseUnlocked distributes a decoded snapshot into per-file groups.
+// Each decoded list is dropped from data once grouped, so the snapshot is
+// freed while the groups fill instead of both living until the end.
 func (s *GOBSymbolStore) applyBaseUnlocked(data *gobSymbolData, pool symbolStrings) {
 	for name, list := range data.Index.Symbols {
+		delete(data.Index.Symbols, name)
 		name = pool.intern(name)
 		for i := range list {
 			pool.symbol(&list[i])
@@ -229,6 +377,7 @@ func (s *GOBSymbolStore) applyBaseUnlocked(data *gobSymbolData, pool symbolStrin
 		}
 	}
 	for name, list := range data.Index.References {
+		delete(data.Index.References, name)
 		name = pool.intern(name)
 		for i := range list {
 			pool.reference(&list[i])
@@ -243,6 +392,7 @@ func (s *GOBSymbolStore) applyBaseUnlocked(data *gobSymbolData, pool symbolStrin
 		pool.edge(&data.Index.CallGraph[i])
 	}
 	s.edges = groupFileEntries(data.Index.CallGraph, func(v CallEdge) string { return v.File })
+	data.Index.CallGraph = nil
 	s.updatedAt = data.Index.UpdatedAt
 	if data.Index.Version != 0 {
 		s.version = data.Index.Version
@@ -290,6 +440,7 @@ func (s *GOBSymbolStore) appendRefUnlocked(name string, ref Reference) {
 func (s *GOBSymbolStore) Persist(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// A released lazy store has nothing pending: no dirty entries, no load.
 	if !s.constructorPersistPending && len(s.dirty) == 0 {
 		return nil
 	}
@@ -555,7 +706,9 @@ func (s *GOBSymbolStore) SaveFile(ctx context.Context, filePath string, symbols 
 // version stays whatever was already stored (or empty) — call
 // SaveFileWithSignature to update both fingerprints at once.
 func (s *GOBSymbolStore) SaveFileWithContentHash(ctx context.Context, filePath string, contentHash string, symbols []Symbol, refs []Reference) error {
-	s.mu.Lock()
+	if err := s.lockResident(); err != nil {
+		return err
+	}
 	defer s.mu.Unlock()
 	s.saveFileUnlocked(filePath, contentHash, symbols, refs)
 	return nil
@@ -566,7 +719,9 @@ func (s *GOBSymbolStore) SaveFileWithContentHash(ctx context.Context, filePath s
 // them. Dedup callers can then ask GetFileExtractorVersion alongside
 // GetFileContentHash and re-extract whenever either has drifted.
 func (s *GOBSymbolStore) SaveFileWithSignature(ctx context.Context, filePath string, contentHash, extractorVersion string, symbols []Symbol, refs []Reference) error {
-	s.mu.Lock()
+	if err := s.lockResident(); err != nil {
+		return err
+	}
 	defer s.mu.Unlock()
 	s.saveFileUnlocked(filePath, contentHash, symbols, refs)
 	current, ok := s.fileExtractorVersions[filePath]
@@ -719,7 +874,9 @@ func (s *GOBSymbolStore) sameEntriesUnlocked(filePath string, symbols []Symbol, 
 
 // DeleteFile removes all symbols and references for a file.
 func (s *GOBSymbolStore) DeleteFile(ctx context.Context, filePath string) error {
-	s.mu.Lock()
+	if err := s.lockResident(); err != nil {
+		return err
+	}
 	defer s.mu.Unlock()
 	removed := s.removeEntriesUnlocked(filePath)
 	if _, ok := s.fileExtractorVersions[filePath]; ok {
@@ -785,7 +942,9 @@ func (s *GOBSymbolStore) removeEntriesUnlocked(filePath string) bool {
 // cross-file insertion order is not retained; GetCallGraph picks the first
 // file path when a name has multiple definitions.
 func (s *GOBSymbolStore) LookupSymbol(ctx context.Context, name string) ([]Symbol, error) {
-	s.mu.RLock()
+	if err := s.rlockResident(); err != nil {
+		return nil, err
+	}
 	defer s.mu.RUnlock()
 
 	byFile := s.symbols[name]
@@ -806,7 +965,9 @@ func (s *GOBSymbolStore) symbolsNamedLocked(name string) []Symbol {
 
 // LookupCallers finds all references/callers of a symbol.
 func (s *GOBSymbolStore) LookupCallers(ctx context.Context, symbolName string) ([]Reference, error) {
-	s.mu.RLock()
+	if err := s.rlockResident(); err != nil {
+		return nil, err
+	}
 	defer s.mu.RUnlock()
 
 	byFile := s.refs[symbolName]
@@ -818,7 +979,9 @@ func (s *GOBSymbolStore) LookupCallers(ctx context.Context, symbolName string) (
 
 // LookupCallees finds all symbols called by a function.
 func (s *GOBSymbolStore) LookupCallees(ctx context.Context, symbolName string, file string) ([]Reference, error) {
-	s.mu.RLock()
+	if err := s.rlockResident(); err != nil {
+		return nil, err
+	}
 	defer s.mu.RUnlock()
 
 	var callees []Reference
@@ -859,7 +1022,9 @@ func (s *GOBSymbolStore) LookupCallees(ctx context.Context, symbolName string, f
 
 // LookupReaders finds property/data readers for a symbol name.
 func (s *GOBSymbolStore) LookupReaders(ctx context.Context, symbolName string) ([]Reference, error) {
-	s.mu.RLock()
+	if err := s.rlockResident(); err != nil {
+		return nil, err
+	}
 	defer s.mu.RUnlock()
 
 	byFile := s.refs[symbolName]
@@ -871,7 +1036,9 @@ func (s *GOBSymbolStore) LookupReaders(ctx context.Context, symbolName string) (
 
 // LookupWriters finds property/data writers for a symbol name.
 func (s *GOBSymbolStore) LookupWriters(ctx context.Context, symbolName string) ([]Reference, error) {
-	s.mu.RLock()
+	if err := s.rlockResident(); err != nil {
+		return nil, err
+	}
 	defer s.mu.RUnlock()
 
 	byFile := s.refs[symbolName]
@@ -912,7 +1079,9 @@ func isCallReference(ref Reference) bool {
 
 // GetCallGraph builds a call graph from a starting symbol.
 func (s *GOBSymbolStore) GetCallGraph(ctx context.Context, symbolName string, depth int) (*CallGraph, error) {
-	s.mu.RLock()
+	if err := s.rlockResident(); err != nil {
+		return nil, err
+	}
 	defer s.mu.RUnlock()
 
 	graph := &CallGraph{
@@ -1009,7 +1178,9 @@ func (s *GOBSymbolStore) GetCallGraph(ctx context.Context, symbolName string, de
 
 // GetSymbolsForFile returns all symbols defined in a specific file.
 func (s *GOBSymbolStore) GetSymbolsForFile(ctx context.Context, filePath string) ([]Symbol, error) {
-	s.mu.RLock()
+	if err := s.rlockResident(); err != nil {
+		return nil, err
+	}
 	defer s.mu.RUnlock()
 
 	var result []Symbol
@@ -1027,7 +1198,9 @@ func (s *GOBSymbolStore) GetSymbolsForFile(ctx context.Context, filePath string)
 
 // GetCallEdges returns all call graph edges.
 func (s *GOBSymbolStore) GetCallEdges(ctx context.Context) ([]CallEdge, error) {
-	s.mu.RLock()
+	if err := s.rlockResident(); err != nil {
+		return nil, err
+	}
 	defer s.mu.RUnlock()
 
 	all := s.allEdgesLocked()
@@ -1043,7 +1216,9 @@ func (s *GOBSymbolStore) Close() error {
 
 // GetStats returns statistics about the symbol index.
 func (s *GOBSymbolStore) GetStats(ctx context.Context) (*SymbolStats, error) {
-	s.mu.RLock()
+	if err := s.rlockResident(); err != nil {
+		return nil, err
+	}
 	defer s.mu.RUnlock()
 
 	var size int64
@@ -1067,7 +1242,10 @@ func (s *GOBSymbolStore) GetStats(ctx context.Context) (*SymbolStats, error) {
 
 // IndexedFiles returns a snapshot of file membership for reconciliation.
 func (s *GOBSymbolStore) IndexedFiles() []string {
-	s.mu.RLock()
+	if err := s.rlockResident(); err != nil {
+		log.Printf("Warning: %v", err)
+		return nil
+	}
 	defer s.mu.RUnlock()
 	files := make([]string, 0, len(s.fileIndex))
 	for path := range s.fileIndex {
@@ -1079,14 +1257,20 @@ func (s *GOBSymbolStore) IndexedFiles() []string {
 
 // IsFileIndexed checks if a file has been indexed.
 func (s *GOBSymbolStore) IsFileIndexed(filePath string) bool {
-	s.mu.RLock()
+	if err := s.rlockResident(); err != nil {
+		log.Printf("Warning: %v", err)
+		return false
+	}
 	defer s.mu.RUnlock()
 	return s.fileIndex[filePath]
 }
 
 // GetFileContentHash returns the stored content hash for a file when available.
 func (s *GOBSymbolStore) GetFileContentHash(filePath string) (string, bool) {
-	s.mu.RLock()
+	if err := s.rlockResident(); err != nil {
+		log.Printf("Warning: %v", err)
+		return "", false
+	}
 	defer s.mu.RUnlock()
 	hash, ok := s.fileContentHashes[filePath]
 	return hash, ok
@@ -1098,7 +1282,10 @@ func (s *GOBSymbolStore) GetFileContentHash(filePath string) (string, bool) {
 // that case the second return is false and callers should treat the
 // cache as stale.
 func (s *GOBSymbolStore) GetFileExtractorVersion(filePath string) (string, bool) {
-	s.mu.RLock()
+	if err := s.rlockResident(); err != nil {
+		log.Printf("Warning: %v", err)
+		return "", false
+	}
 	defer s.mu.RUnlock()
 	version, ok := s.fileExtractorVersions[filePath]
 	return version, ok

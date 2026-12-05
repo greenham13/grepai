@@ -132,14 +132,123 @@ func (s *Server) loadWorkspaceSymbolStores(ctx context.Context, workspace, proje
 		if project != "" && project != p.Name {
 			continue
 		}
-		st, err := s.loadSymbolStore(ctx, p.Path)
-		if err != nil {
-			return nil, fmt.Errorf("failed to load symbol index for project %s: %w", p.Name, err)
-		}
-		stores = append(stores, st)
+		stores = append(stores, &cachedSymbolStore{cache: &s.symbols, path: config.GetSymbolIndexPath(p.Path), name: p.Name})
 	}
 	if project != "" && len(stores) == 0 {
 		return nil, fmt.Errorf("project %q not found in workspace %q", project, workspace)
 	}
 	return stores, nil
+}
+
+// cachedSymbolStore is one workspace project's index, fetched through the
+// bounded cache on every call. A workspace query over many projects then
+// holds at most the cache bound, not every project's decoded index.
+type cachedSymbolStore struct {
+	cache *symbolCache
+	path  string
+	name  string
+}
+
+func (c *cachedSymbolStore) store(ctx context.Context) (*trace.GOBSymbolStore, error) {
+	st, err := c.cache.load(ctx, c.path)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load symbol index for project %s: %w", c.name, err)
+	}
+	return st, nil
+}
+
+func (c *cachedSymbolStore) SaveFile(ctx context.Context, filePath string, symbols []trace.Symbol, refs []trace.Reference) error {
+	return fmt.Errorf("symbol index for project %s is read-only here", c.name)
+}
+
+func (c *cachedSymbolStore) DeleteFile(ctx context.Context, filePath string) error {
+	return fmt.Errorf("symbol index for project %s is read-only here", c.name)
+}
+
+func (c *cachedSymbolStore) IsFileIndexed(filePath string) bool {
+	st, err := c.store(context.Background())
+	return err == nil && st.IsFileIndexed(filePath)
+}
+
+func (c *cachedSymbolStore) LookupSymbol(ctx context.Context, name string) ([]trace.Symbol, error) {
+	st, err := c.store(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return st.LookupSymbol(ctx, name)
+}
+
+func (c *cachedSymbolStore) LookupCallers(ctx context.Context, symbolName string) ([]trace.Reference, error) {
+	st, err := c.store(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return st.LookupCallers(ctx, symbolName)
+}
+
+func (c *cachedSymbolStore) LookupCallees(ctx context.Context, symbolName string, file string) ([]trace.Reference, error) {
+	st, err := c.store(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return st.LookupCallees(ctx, symbolName, file)
+}
+
+func (c *cachedSymbolStore) LookupReaders(ctx context.Context, symbolName string) ([]trace.Reference, error) {
+	st, err := c.store(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return st.LookupReaders(ctx, symbolName)
+}
+
+func (c *cachedSymbolStore) LookupWriters(ctx context.Context, symbolName string) ([]trace.Reference, error) {
+	st, err := c.store(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return st.LookupWriters(ctx, symbolName)
+}
+
+func (c *cachedSymbolStore) GetCallGraph(ctx context.Context, symbolName string, depth int) (*trace.CallGraph, error) {
+	st, err := c.store(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return st.GetCallGraph(ctx, symbolName, depth)
+}
+
+func (c *cachedSymbolStore) Load(ctx context.Context) error {
+	_, err := c.store(ctx)
+	return err
+}
+
+// Persist and Close have nothing to do: the cache owns the loaded stores
+// and nothing here writes to them.
+func (c *cachedSymbolStore) Persist(ctx context.Context) error { return nil }
+
+func (c *cachedSymbolStore) Close() error { return nil }
+
+func (c *cachedSymbolStore) GetSymbolsForFile(ctx context.Context, filePath string) ([]trace.Symbol, error) {
+	st, err := c.store(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return st.GetSymbolsForFile(ctx, filePath)
+}
+
+func (c *cachedSymbolStore) GetCallEdges(ctx context.Context) ([]trace.CallEdge, error) {
+	st, err := c.store(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return st.GetCallEdges(ctx)
+}
+
+func (c *cachedSymbolStore) GetStats(ctx context.Context) (*trace.SymbolStats, error) {
+	st, err := c.store(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return st.GetStats(ctx)
 }

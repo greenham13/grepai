@@ -289,13 +289,21 @@ func runSharedStartupReconciliation(ctx context.Context, projects []*workspacePr
 		workspaceReconciliationWalker(list))
 }
 
-func startWorkspaceReconciliation(ctx context.Context, fence *watchMutationFence, shared store.VectorStore, runtimes map[string]*workspaceProjectRuntime, staleRequests <-chan struct{}) watchMutationWorker {
+func startWorkspaceReconciliation(ctx context.Context, fence *watchMutationFence, shared store.VectorStore, runtimes map[string]*workspaceProjectRuntime, staleRequests <-chan struct{}, symbolRebuilds <-chan *workspaceProjectRuntime) watchMutationWorker {
 	projects := make([]*workspaceProjectRuntime, 0, len(runtimes))
 	for _, project := range runtimes {
 		projects = append(projects, project)
 	}
 	sort.Slice(projects, func(i, j int) bool { return projects[i].project.Name < projects[j].project.Name })
 	stale := projectsWithoutLiveWatch(runtimes)
+	fullWalk := func(reason string) func(context.Context, *workspaceProjectRuntime) indexer.StartupPlan {
+		return func(context.Context, *workspaceProjectRuntime) indexer.StartupPlan {
+			return indexer.StartupPlan{Kind: indexer.StartupFull, Reason: reason}
+		}
+	}
+	ownWalk := policyWalk(fence, func(ctx context.Context, r *workspaceProjectRuntime, _ indexer.StartupPlan) error {
+		return reconcileWorkspaceProject(ctx, r)
+	})
 	return startWatchMutationWorker(ctx, fence, func(ctx context.Context) {
 		list := newSharedDocumentList(shared)
 		runStartupReconciliation(ctx, projects,
@@ -310,15 +318,22 @@ func startWorkspaceReconciliation(ctx context.Context, fence *watchMutationFence
 			case <-staleRequests:
 				runStartupReconciliation(ctx, stale, 0,
 					reconcileDuration("GREPAI_STARTUP_RECONCILE_PACE", 250*time.Millisecond),
-					func(context.Context, *workspaceProjectRuntime) indexer.StartupPlan {
-						return indexer.StartupPlan{Kind: indexer.StartupFull, Reason: "live watch unavailable"}
-					},
-					policyWalk(fence, func(ctx context.Context, r *workspaceProjectRuntime, _ indexer.StartupPlan) error {
-						return reconcileWorkspaceProject(ctx, r)
-					}))
+					fullWalk("live watch unavailable"), ownWalk)
+			case r := <-symbolRebuilds:
+				rebuildSymbolIndex(ctx, r, ownWalk)
 			}
 		}
 	})
+}
+
+// rebuildSymbolIndex fully walks a project whose symbol index could not be
+// read; every traced file is extracted again into the emptied index.
+func rebuildSymbolIndex(ctx context.Context, r *workspaceProjectRuntime, walk func(context.Context, *workspaceProjectRuntime, indexer.StartupPlan) error) {
+	runStartupReconciliation(ctx, []*workspaceProjectRuntime{r}, 0, 0,
+		func(context.Context, *workspaceProjectRuntime) indexer.StartupPlan {
+			return indexer.StartupPlan{Kind: indexer.StartupFull, Reason: "symbol index unreadable"}
+		},
+		walk)
 }
 
 // reconcileWorkspaceProject walks one project, listing its documents from its
@@ -415,7 +430,13 @@ func (r *workspaceProjectRuntime) finishReconcile(ctx context.Context, before in
 				return fmt.Errorf("save config: %w", err)
 			}
 		}
-		return r.idx.WriteScanSnapshot(ctx)
+		if err := r.idx.WriteScanSnapshot(ctx); err != nil {
+			return err
+		}
+		// Persisted above; startup walks every changed project in turn and
+		// must not keep each one's index. A later event loads it again.
+		r.symbolStore.ReleaseIfIdle(0)
+		return nil
 	})
 	if err != nil {
 		return err

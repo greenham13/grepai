@@ -187,3 +187,63 @@ func TestCloseSymbolStores_should_close_all_stores(t *testing.T) {
 	stores := []SymbolStore{store1, store2}
 	CloseSymbolStores(stores) // Should not panic
 }
+
+// A workspace query must not load every project's index before the first
+// lookup; each loads when visited and can be released before the next.
+func TestLoadWorkspaceSymbolStores_loads_each_project_on_first_use(t *testing.T) {
+	tmpDir := t.TempDir()
+	cleanup := setTestHomeDir(t, tmpDir)
+	defer cleanup()
+
+	ctx := context.Background()
+	var projects []config.ProjectEntry
+	for _, name := range []string{"proj-a", "proj-b", "proj-c"} {
+		dir := filepath.Join(tmpDir, name)
+		eager := NewGOBSymbolStore(config.GetSymbolIndexPath(dir))
+		if err := eager.SaveFile(ctx, "main.go", []Symbol{{Name: "Shared", File: "main.go", Line: 1}}, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := eager.Persist(ctx); err != nil {
+			t.Fatal(err)
+		}
+		projects = append(projects, config.ProjectEntry{Name: name, Path: dir})
+	}
+	writeWorkspaceConfig(t, tmpDir, &config.WorkspaceConfig{
+		Version:    1,
+		Workspaces: map[string]config.Workspace{"test-ws": {Name: "test-ws", Projects: projects}},
+	})
+
+	stores, err := LoadWorkspaceSymbolStores(ctx, "test-ws", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resident := func() int {
+		n := 0
+		for _, ss := range stores {
+			if ss.(*GOBSymbolStore).Resident() {
+				n++
+			}
+		}
+		return n
+	}
+	if got := resident(); got != 0 {
+		t.Fatalf("%d indexes in memory before any lookup", got)
+	}
+	found := 0
+	for i, ss := range stores {
+		if i > 0 {
+			ReleaseSymbolStore(stores[i-1])
+		}
+		syms, err := ss.LookupSymbol(ctx, "Shared")
+		if err != nil {
+			t.Fatal(err)
+		}
+		found += len(syms)
+		if got := resident(); got != 1 {
+			t.Fatalf("visiting project %d: %d indexes in memory, want 1", i, got)
+		}
+	}
+	if found != 3 {
+		t.Fatalf("found %d symbols across projects, want 3", found)
+	}
+}

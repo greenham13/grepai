@@ -2395,7 +2395,8 @@ func handleFileEvent(ctx context.Context, idx *indexer.Indexer, scanner *indexer
 			fileExisted = true
 		}
 	}
-	if symbolStore != nil {
+	// Only for stats: a lazy store must not load for every saved file.
+	if symbolStore != nil && onStats != nil {
 		if syms, err := symbolStore.GetSymbolsForFile(ctx, event.Path); err == nil {
 			oldSymbolCount = len(syms)
 		}
@@ -2509,9 +2510,12 @@ func handleFileEvent(ctx context.Context, idx *indexer.Indexer, scanner *indexer
 			log.Printf("Failed to remove %s from index: %v", event.Path, err)
 			return
 		}
-		// Also remove from symbol index
-		if err := symbolStore.DeleteFile(ctx, event.Path); err != nil {
-			log.Printf("Failed to remove symbols for %s: %v", event.Path, err)
+		// Also remove from symbol index. Only traced files have entries, and
+		// a lazy store must not load to delete nothing.
+		if isTracedLanguage(strings.ToLower(filepath.Ext(event.Path)), enabledLanguages) {
+			if err := symbolStore.DeleteFile(ctx, event.Path); err != nil {
+				log.Printf("Failed to remove symbols for %s: %v", event.Path, err)
+			}
 		}
 
 		if onStats != nil {
@@ -2937,6 +2941,9 @@ func runWorkspaceWatchForeground(logDir string, ws *config.Workspace) error {
 			}
 		}
 	}
+	// A project whose symbol index fails to decode on its first lazy load is
+	// queued here for a full walk, which rebuilds the index.
+	symbolRebuilds := make(chan *workspaceProjectRuntime, len(ws.Projects))
 	// Start each project's event writer before registering the next project.
 	// No scan, git probe, or RPG rebuild is on this startup path.
 	initialize := func(ctx context.Context, ws *config.Workspace, project config.ProjectEntry, emb embedder.Embedder, st store.VectorStore, backend *watcher.Backend, background bool) (*workspaceProjectRuntime, watchSource, error) {
@@ -2952,6 +2959,12 @@ func runWorkspaceWatchForeground(logDir string, ws *config.Workspace) error {
 			go monitorWorkspaceWatcher(workerCtx, runtime, mutationFence, func() { _ = backend.Close() }, withdrawReadiness, fatalChan)
 		}
 		persistence.track(runtime)
+		runtime.symbolStore.SetLoadFailureHook(func(error) {
+			select {
+			case symbolRebuilds <- runtime:
+			default:
+			}
+		})
 		watchCfg := runtime.cfg.Watch
 		writer := startWorkspaceProjectWriter(workerCtx, mutationFence, runtime)
 		workers = append(workers, writer)
@@ -3038,7 +3051,10 @@ func runWorkspaceWatchForeground(logDir string, ws *config.Workspace) error {
 	}
 
 	staleRequests := make(chan struct{}, 1)
-	workers = append(workers, startWorkspaceReconciliation(workerCtx, mutationFence, st, runtimes, staleRequests))
+	workers = append(workers, startWorkspaceReconciliation(workerCtx, mutationFence, st, runtimes, staleRequests, symbolRebuilds))
+	symbolIdle := reconcileDuration("GREPAI_SYMBOL_STORE_IDLE", defaultSymbolStoreIdle)
+	releaseTicker := time.NewTicker(symbolReleaseInterval(symbolIdle))
+	defer releaseTicker.Stop()
 	var reconcileTicks <-chan time.Time
 	if staleCount > 0 {
 		ticker := time.NewTicker(staleReconcileInterval)
@@ -3057,6 +3073,8 @@ func runWorkspaceWatchForeground(logDir string, ws *config.Workspace) error {
 		persistence:       persistence,
 		reconcileTicks:    reconcileTicks,
 		reconcileStale:    staleRequests,
+		releaseTicks:      releaseTicker.C,
+		symbolIdle:        symbolIdle,
 		stopForwarders:    stopForwarders,
 		stopWorkers:       stopWorkers,
 		workers:           workers,
@@ -3155,15 +3173,12 @@ func initializeWorkspaceRuntime(ctx context.Context, ws *config.Workspace, proje
 		return nil, nil, fmt.Errorf("scan rules: %w", err)
 	}
 	idx.SetReconciliationScope(fmt.Sprintf("%x", sha256.Sum256(receipt)))
-	symbolStore := trace.NewGOBSymbolStore(config.GetSymbolIndexPath(project.Path))
+	// Lazy: a workspace serves hundreds of projects and most are idle, so
+	// each index is read on first use and dropped again when idle. A file
+	// that fails to decode on that first use is rebuilt by a full walk.
+	symbolStore := trace.NewLazyGOBSymbolStore(config.GetSymbolIndexPath(project.Path), true)
 	_, symbolStatErr := os.Stat(config.GetSymbolIndexPath(project.Path))
 	auxiliaryIndexesLoaded := symbolStatErr == nil
-	if err := symbolStore.Load(ctx); err != nil {
-		auxiliaryIndexesLoaded = false
-		log.Printf("Warning: failed to load symbol index for %s: %v", project.Path, err)
-	} else {
-		compactSparseSymbolStore(ctx, symbolStore, project.Path)
-	}
 
 	tracedLanguages := projectCfg.Trace.EnabledLanguages
 	if len(tracedLanguages) == 0 {

@@ -194,7 +194,11 @@ func runRefs(symbolName string, readers bool) (refsResult, error) {
 	}
 
 	result := refsResult{Query: symbolName, Kind: "property", Mode: "fast"}
-	for _, ss := range stores {
+	for i, ss := range stores {
+		// One project index in memory at a time.
+		if i > 0 {
+			trace.ReleaseSymbolStore(stores[i-1])
+		}
 		var refs []trace.Reference
 		var err error
 		if readers {

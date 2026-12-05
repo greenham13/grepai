@@ -187,7 +187,11 @@ func runTraceCallers(cmd *cobra.Command, args []string) error {
 		defer trace.CloseSymbolStores(stores)
 
 		result := trace.TraceResult{Query: symbolName, Mode: traceMode}
-		for _, ss := range stores {
+		for i, ss := range stores {
+			// One project index in memory at a time.
+			if i > 0 {
+				trace.ReleaseSymbolStore(stores[i-1])
+			}
 			refs, err := ss.LookupCallers(ctx, symbolName)
 			if err != nil {
 				log.Printf("Warning: failed to lookup callers of %q: %v", symbolName, err)
@@ -353,7 +357,11 @@ func runTraceCallees(cmd *cobra.Command, args []string) error {
 		defer trace.CloseSymbolStores(stores)
 
 		result := trace.TraceResult{Query: symbolName, Mode: traceMode}
-		for _, ss := range stores {
+		for i, ss := range stores {
+			// One project index in memory at a time.
+			if i > 0 {
+				trace.ReleaseSymbolStore(stores[i-1])
+			}
 			symbols, err := ss.LookupSymbol(ctx, symbolName)
 			if err != nil {
 				log.Printf("Warning: failed to lookup symbol %q: %v", symbolName, err)
@@ -514,7 +522,11 @@ func runTraceGraph(cmd *cobra.Command, args []string) error {
 		}
 		edgeSeen := make(map[string]bool)
 
-		for _, ss := range stores {
+		for i, ss := range stores {
+			// One project index in memory at a time.
+			if i > 0 {
+				trace.ReleaseSymbolStore(stores[i-1])
+			}
 			graph, graphErr := ss.GetCallGraph(ctx, symbolName, traceDepth)
 			if graphErr != nil {
 				continue
