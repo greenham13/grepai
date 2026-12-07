@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Watcher starts never scan** (**behaviour change**): `grepai watch` no longer walks the project, runs `git status`, lists the vector store, or polls on start. It loads the saved index, replays the changes its journal names (`.grepai/pending-paths`) and registers watches from the saved directory list (`.grepai/watch-dirs`). Building or rescanning happens only with the new `--rescan` flag (`--rescan-project NAME` with `--workspace`). A project that was never built stays unbuilt until then.
+- **Index coverage is recorded**: `.grepai/coverage.json` holds `state` (`unbuilt`, `complete`, `stale`, `unavailable`) and the known gaps; every restart records `unobserved-window`. Shown by `grepai status --no-ui`, `grepai status --coverage-json`, `grepai workspace status <ws> --coverage-json` and `grepai search --json --coverage`. The workspace watcher keeps one aggregate file beside its log.
+- A directory created while watching is watched from then on; files already inside it are not imported (`new-directory-contents-unknown`).
+- A watched directory deleted or moved out while watching drops its indexed files that are proven gone; files that exist again or cannot be checked stay indexed and are disclosed (`removed-directory-unverified`). Before, the folder's watches were dropped and its files stayed in search results.
+- A changed `.gitignore` / `.grepaiignore` is applied live: that file is re-read and newly excluded files leave the index.
+- Linked worktrees come from a saved registry and git worktree-folder events instead of a 3-second `git worktree list` poll.
+- Watcher logs state coverage for tools that read them: `startup: no scan; P project(s) replay saved changes, U not built, S stale, X unavailable, C complete` once, then `[name] coverage: <state>` for every project and again on each change, and `coverage changed: ...` when the counts change. A build or replay publishes its new state before its `Initial scan complete` / `replayed` line.
+- Saved work from older builds remains usable: a scan receipt, or a nonempty decoded snapshot together with a named nonempty local `index.gob`, reports built with unknown source coverage. Missing saved rules or watch directories still prevent live updates until an explicit rescan. No startup scan repairs those gaps.
+
+### Fixed
+
+- A workspace project without `.grepai/config.yaml` no longer reports changed settings on the start after its first build.
+
+### Removed
+
+- Automatic recovery walks: missing receipt, changed scope, git probe failure, more than 20,000 changed paths, nested repository change, rule-file change, store membership gap, unreadable symbol index, and the 5-minute walk for projects without live watching. Each is now a coverage gap.
+- The macOS directory poller. macOS has no live watching until an event source that needs no scan is available; indexes change through `--rescan`.
+
 ## [0.37.0] - 2026-09-10
 
 ### Added

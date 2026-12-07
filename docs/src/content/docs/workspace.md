@@ -92,12 +92,17 @@ grepai workspace add my-fullstack /path/to/shared-lib
 ### 3. Start Indexing
 
 ```bash
-# Foreground mode
-grepai watch --workspace my-fullstack
+# Build every project once (foreground)
+grepai watch --workspace my-fullstack --rescan
 
-# Background mode
-grepai watch --workspace my-fullstack --background
+# Build only named projects
+grepai watch --workspace my-fullstack --rescan-project frontend --rescan-project api
+
+# Later starts: no scan (add --background for a daemon)
+grepai watch --workspace my-fullstack
 ```
+
+A start without `--rescan` never walks a project, runs git, or lists the shared store. Projects that were never built are left alone and reported as `unbuilt`. See [Starts never scan](/grepai/watch-guide/#starts-never-scan).
 
 ### 4. Search Across Projects
 
@@ -175,6 +180,9 @@ grepai watch --workspace my-fullstack --background
 
 # Check watcher status
 grepai watch --workspace my-fullstack --status
+
+# Index coverage of every project, as one JSON object
+grepai workspace status my-fullstack --coverage-json
 
 # Stop background watcher
 grepai watch --workspace my-fullstack --stop

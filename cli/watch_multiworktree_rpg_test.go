@@ -72,6 +72,7 @@ func normalizedPath(p string) string {
 }
 
 func TestWatchProject_MultiWorktreeRPGIntegration(t *testing.T) {
+	explicitRescan(t)
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not found")
 	}

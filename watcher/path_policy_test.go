@@ -63,7 +63,7 @@ func TestPathPolicyRegistrationFailsExplicitly(t *testing.T) {
 	w := newTestWatcher(t, t.TempDir())
 	defer w.Close()
 	p.state.Store(2)
-	err := w.Start(context.Background())
+	err := w.StartWithWalk(context.Background())
 	var registration *RegistrationError
 	if !errors.As(err, &registration) || !indexer.IsPathPolicyError(err) {
 		t.Fatalf("lost registration policy failure: %v", err)

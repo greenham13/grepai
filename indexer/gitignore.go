@@ -2,6 +2,8 @@ package indexer
 
 import (
 	"bufio"
+	"errors"
+	"fmt"
 	"log"
 	"os"
 	"path"
@@ -67,8 +69,12 @@ type IgnoreMatcher struct {
 
 	// rulesMu guards the compiled rule files, which a startup refresh can
 	// replace while the watcher and scanner evaluate paths.
-	rulesMu           sync.RWMutex
-	files             []IgnoreFileRecord
+	rulesMu sync.RWMutex
+	files   []IgnoreFileRecord
+	// allRecords is the unfiltered set files was compiled from; it is what
+	// the manifest stores.
+	allRecords        []IgnoreFileRecord
+	savedRulesStale   bool
 	externalGitignore string
 }
 
@@ -87,33 +93,47 @@ func NewIgnoreMatcher(projectRoot string, extraIgnore []string, externalGitignor
 	return m, nil
 }
 
+// ErrIgnoreRulesNotSaved means no explicit build has saved this project's
+// rule files. Finding them needs a listing of the tree, which only an
+// explicit build may do.
+var ErrIgnoreRulesNotSaved = errors.New("ignore rules were never saved for this project")
+
 // NewSavedIgnoreMatcher builds the matcher from the rule files saved by the
-// previous watcher, so a restart does not walk the project. Only a caller
-// that validates the saved rules against git (the workspace startup plan,
-// which refreshes them when git reports a changed rule file) may use it.
+// last explicit build or live rule change. It never lists the tree and never
+// runs git: without saved rules it returns ErrIgnoreRulesNotSaved. Rules saved
+// under different ignore settings are still loaded (they are filtered again
+// here) and SavedRulesStale reports the difference.
 func NewSavedIgnoreMatcher(projectRoot string, extraIgnore []string, externalGitignore string) (*IgnoreMatcher, error) {
 	m, err := newIgnoreMatcherBase(projectRoot, extraIgnore, externalGitignore)
 	if err != nil {
 		return nil, err
 	}
-	key := m.manifestKey()
-	if records, ok := loadIgnoreManifest(projectRoot, key); ok {
-		if err := m.setFiles(records); err != nil {
-			return nil, err
-		}
-		return m, nil
-	}
-	records, err := m.discoverIgnoreFiles()
-	if err != nil {
-		return nil, err
+	records, key, ok := loadIgnoreManifest(projectRoot)
+	if !ok {
+		return nil, ErrIgnoreRulesNotSaved
 	}
 	if err := m.setFiles(records); err != nil {
 		return nil, err
 	}
-	if err := saveIgnoreManifest(projectRoot, key, records); err != nil {
-		log.Printf("Warning: could not save ignore-file manifest for %s: %v", projectRoot, err)
-	}
+	m.savedRulesStale = key != m.manifestKey()
 	return m, nil
+}
+
+// SavedRulesStale reports that the saved rule files were collected under
+// other ignore settings, so rule files in folders those settings pruned may
+// be missing.
+func (m *IgnoreMatcher) SavedRulesStale() bool { return m.savedRulesStale }
+
+// SaveRuleFiles saves the loaded rule files for later starts.
+func (m *IgnoreMatcher) SaveRuleFiles() error {
+	m.rulesMu.RLock()
+	records := m.allRecords
+	m.rulesMu.RUnlock()
+	if err := saveIgnoreManifest(m.projectRoot, m.manifestKey(), records); err != nil {
+		return fmt.Errorf("save ignore-file manifest: %w", err)
+	}
+	m.savedRulesStale = false
+	return nil
 }
 
 func newIgnoreMatcherBase(projectRoot string, extraIgnore []string, externalGitignore string) (*IgnoreMatcher, error) {
@@ -152,8 +172,8 @@ func newIgnoreMatcherBase(projectRoot string, extraIgnore []string, externalGiti
 // ignoreFileWalks counts full-tree rule-file walks; tests assert restarts do none.
 var ignoreFileWalks atomic.Int64
 
-// walkIgnoreFiles is the full-tree discovery used only when git cannot list
-// the rule files (not a repository) or a .grepaiignore negation can re-include
+// walkIgnoreFiles is the full-tree discovery an explicit build uses when git
+// cannot list the rule files (not a repository) or a .grepaiignore negation can re-include
 // gitignored folders whose own rule files git does not list.
 func (m *IgnoreMatcher) walkIgnoreFiles() ([]IgnoreFileRecord, error) {
 	ignoreFileWalks.Add(1)
@@ -278,6 +298,7 @@ func (m *IgnoreMatcher) setFiles(records []IgnoreFileRecord) error {
 	m.hasGrepaiNegations = hasNegations
 	m.hasRootNegations = hasRootNegations
 	m.files = kept
+	m.allRecords = records
 	m.hardDirMu.Lock()
 	m.hardDirCache = nil
 	m.hardDirMu.Unlock()

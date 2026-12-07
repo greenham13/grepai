@@ -10,7 +10,7 @@ import (
 
 // PathPolicy can only exclude paths; false leaves ordinary ignore rules in force.
 // Implementations must support concurrent calls. Scope identifies immutable policy
-// settings; dynamic exclusions are rechecked before scans and git receipt reuse.
+// settings; a changed scope is recorded as a coverage gap at the next start.
 type PathPolicy interface {
 	Exclude(relativePath string) (bool, error)
 	Scope() string

@@ -1088,7 +1088,7 @@ func runWatchUIWorker(ctx context.Context, p *tea.Program) (err error) {
 		return fmt.Errorf("failed to load configuration: %w", err)
 	}
 
-	initialLinked := discoverWorktreesForWatch(projectRoot)
+	initialLinked := knownWorktreesForWatch(projectRoot)
 
 	registerLogSource, resolveLogSource := newWatchUILogSourceResolver(projectRoot)
 	for _, linkedRoot := range initialLinked {

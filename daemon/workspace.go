@@ -24,6 +24,12 @@ func GetWorkspacePIDFile(logDir, workspaceName string) string {
 }
 
 // GetWorkspaceLogFile returns the path to the log file for a workspace.
+// GetWorkspaceCoverageFile is the aggregate coverage record the workspace
+// watcher keeps beside its log: one file for every project.
+func GetWorkspaceCoverageFile(logDir, workspaceName string) string {
+	return filepath.Join(logDir, workspaceLogPrefix+workspaceName+"-coverage.json")
+}
+
 func GetWorkspaceLogFile(logDir, workspaceName string) string {
 	return filepath.Join(logDir, workspaceLogPrefix+workspaceName+workspaceLogSuffix)
 }

@@ -16,8 +16,7 @@ const subscriberEventBuffer = 1024
 var errBackendClosedForSubscribe = errors.New("shared filesystem watcher is closed")
 
 // Backend owns exactly one event source (one inotify instance on Linux, one
-// ReadDirectoryChangesW watcher on Windows, the directory poller on macOS;
-// see notifier.go) and fans its events out to every Watcher that subscribed
+// ReadDirectoryChangesW watcher on Windows; see notifier.go) and fans its events out to every Watcher that subscribed
 // to it. A workspace of N projects therefore costs one inotify instance
 // instead of N, which keeps it under the per-user fs.inotify.max_user_instances
 // cap (128 by default) that a per-project fsnotify.Watcher exhausts once a
@@ -41,6 +40,9 @@ type Backend struct {
 // NewBackend creates the single event source the subscribers share.
 func NewBackend() (*Backend, error) {
 	source, err := newNotifier()
+	if errors.Is(err, ErrLiveWatchUnsupported) {
+		return nil, err
+	}
 	if err != nil {
 		return nil, &RegistrationError{Operation: "create filesystem watcher", Path: "", Cause: err}
 	}

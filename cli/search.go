@@ -201,6 +201,10 @@ func runSearch(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("--compact flag requires --json or --toon flag")
 	}
 
+	if searchCoverage && !searchJSON {
+		return fmt.Errorf("--coverage flag requires --json flag")
+	}
+
 	// Validate workspace-related flags
 	if len(searchProjects) > 0 && searchWorkspace == "" {
 		return fmt.Errorf("--project flag requires --workspace flag")
@@ -295,6 +299,11 @@ func runSearch(cmd *cobra.Command, args []string) error {
 		}
 		if err != nil {
 			return err
+		}
+		if searchCoverage {
+			if outputStr, err = wrapSearchCoverage(outputStr, projectSearchCoverage(projectRoot)); err != nil {
+				return err
+			}
 		}
 		fmt.Print(outputStr)
 		recordSearchStats(projectRoot, stats.Search, outputModeFromFlags(searchJSON, searchTOON, searchCompact), len(results), outputStr)
@@ -660,6 +669,19 @@ func runWorkspaceSearch(ctx context.Context, query string, projects []string, pa
 		}
 		if err != nil {
 			return err
+		}
+		if searchCoverage {
+			paths := make([]string, len(results))
+			for i, result := range results {
+				paths[i] = result.Chunk.FilePath
+			}
+			coverage, err := workspaceSearchCoverage(ws, resolvedProjects, paths)
+			if err != nil {
+				return err
+			}
+			if outputStr, err = wrapSearchCoverage(outputStr, coverage); err != nil {
+				return err
+			}
 		}
 		fmt.Print(outputStr)
 		recordSearchStats(projectRoot, stats.Search, outputModeFromFlags(searchJSON, searchTOON, searchCompact), len(results), outputStr)

@@ -7,9 +7,11 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
+	"github.com/yoanbernabeu/grepai/config"
 	"github.com/yoanbernabeu/grepai/indexer"
 )
 
@@ -20,6 +22,14 @@ const (
 	EventModify
 	EventDelete
 	EventRename
+	// EventRules: a .gitignore or .grepaiignore changed. Path names the file.
+	EventRules
+	// EventDirUnobserved: a new directory was registered for watching. What
+	// it held before the watch was added is unknown. Path names the directory.
+	EventDirUnobserved
+	// EventDirRemoved: a watched directory was removed or moved out. No
+	// event follows for the files it held. Path names the directory.
+	EventDirRemoved
 )
 
 type FileEvent struct {
@@ -65,6 +75,16 @@ type Watcher struct {
 	pending   map[string]FileEvent
 	pendingMu sync.Mutex
 	timer     *time.Timer
+
+	// walkDir lists a tree to register its directories. Only an explicit
+	// build may use it.
+	walkDir func(string, fs.WalkDirFunc) error
+	// dirsPath is where the registered directory set is saved, so a restart
+	// registers the same directories without listing the tree.
+	dirsPath   string
+	dirsDirty  bool
+	dirsTimer  *time.Timer
+	dirsFailed int
 }
 
 // NewWatcher creates a watcher with its own private fsnotify instance. Use
@@ -112,13 +132,73 @@ func NewWatcherWithBackend(root string, ignore *indexer.IgnoreMatcher, debounceM
 	}
 	w.statPath = os.Stat
 	w.relPath = filepath.Rel
+	w.walkDir = filepath.WalkDir
+	w.dirsPath = filepath.Join(config.GetConfigDir(root), "watch-dirs")
 	w.backendEvents = w.subscriberEvents
 	w.backendErrors = w.subscriberErrors
 	backend.subscribe(w)
 	return w
 }
 
+// Start registers the directories saved by the last explicit build or live
+// session, one watch each, without listing the tree. Without a saved set it
+// returns ErrWatchDirsNotSaved: finding the directories is a scan, which only
+// an explicit build (StartWithWalk) may do. Directories created while no
+// watcher ran are not in the set; UnregisteredDirs and the caller's
+// unobserved-window record disclose that.
 func (w *Watcher) Start(ctx context.Context) error {
+	dirs, err := loadWatchDirs(w.dirsPath)
+	if err != nil {
+		w.Abort()
+		return err
+	}
+	if err := w.addWatch(w.root); err != nil {
+		w.Abort()
+		w.releaseWatches()
+		return &RegistrationError{Operation: "add watch", Path: w.root, Cause: err}
+	}
+	gone := false
+	for _, rel := range dirs {
+		if rel == "." {
+			continue
+		}
+		path := filepath.Join(w.root, rel)
+		// The saved set was filtered by the rules in force when it was
+		// written; rules may have changed since.
+		skip, policyErr := w.ignore.ShouldSkipDirChecked(rel)
+		if policyErr != nil {
+			w.Abort()
+			w.releaseWatches()
+			return &RegistrationError{Operation: "check path policy", Path: path, Cause: policyErr}
+		}
+		if skip {
+			gone = true
+			continue
+		}
+		if err := w.addWatch(path); err != nil {
+			if os.IsNotExist(err) || errors.Is(err, syscall.ENOTDIR) {
+				gone = true // removed while no watcher ran
+				continue
+			}
+			if isWatchLimitError(err) {
+				w.Abort()
+				w.releaseWatches()
+				return &RegistrationError{Operation: "add watch", Path: path, Cause: err}
+			}
+			w.dirsFailed++
+		}
+	}
+	if gone {
+		w.markDirsDirty()
+	}
+	w.processingDone = make(chan struct{})
+	go w.processEvents(ctx)
+	return nil
+}
+
+// StartWithWalk registers every directory by walking the tree, then saves
+// the set. It is the registration an explicit build performs.
+func (w *Watcher) StartWithWalk(ctx context.Context) error {
 	// Add root directory and all subdirectories
 	if err := w.addRecursive(w.root, true); err != nil {
 		w.Abort()
@@ -127,6 +207,11 @@ func (w *Watcher) Start(ctx context.Context) error {
 		w.releaseWatches()
 		return err
 	}
+	if err := w.saveWatchDirs(); err != nil {
+		w.Abort()
+		w.releaseWatches()
+		return &RegistrationError{Operation: "save watched directories", Path: w.dirsPath, Cause: err}
+	}
 
 	// Start event processing
 	w.processingDone = make(chan struct{})
@@ -134,6 +219,10 @@ func (w *Watcher) Start(ctx context.Context) error {
 
 	return nil
 }
+
+// UnregisteredDirs is how many saved directories could not be watched at
+// Start for a reason other than having been removed.
+func (w *Watcher) UnregisteredDirs() int { return w.dirsFailed }
 
 func (w *Watcher) Events() <-chan FileEvent {
 	return w.events
@@ -163,6 +252,7 @@ func (w *Watcher) Ready(publish func() error) error {
 func (w *Watcher) Close() error {
 	w.closeOnce.Do(func() {
 		w.Abort()
+		w.flushWatchDirs()
 		if w.backend == nil {
 			return
 		}
@@ -224,14 +314,15 @@ func (w *Watcher) stopped() bool {
 }
 
 // addRecursive walks the tree rooted at root and registers an fsnotify watch
-// on every directory that isn't ignored. It uses filepath.WalkDir (not
+// on every directory that isn't ignored. Only an explicit build calls it
+// (StartWithWalk); a live event registers the one directory it named. It uses filepath.WalkDir (not
 // filepath.Walk) so that directory entries are read directly from the
 // readdir results instead of an extra Lstat syscall per file -- on repos with
 // 100k+ files this roughly halves the syscall count of the initial/restart
 // tree walk, which matters because watch startup blocks on this before it
 // starts serving fsnotify events.
 func (w *Watcher) addRecursive(root string, rootRequired bool) error {
-	return filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	return w.walkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			if os.IsNotExist(err) && (!rootRequired || path != root) {
 				return nil

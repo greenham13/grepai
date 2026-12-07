@@ -3,11 +3,8 @@ package watcher
 import "github.com/fsnotify/fsnotify"
 
 // notifier is the per-process filesystem event source a Backend fans out.
-// Linux and Windows use fsnotify (inotify / ReadDirectoryChangesW); macOS
-// uses the directory poller in poll.go because fsnotify's kqueue backend
-// opens one descriptor per watched file and a large code root exhausts the
-// machine's whole open-file table (kern.maxfiles), which breaks every other
-// process on the box.
+// Linux and Windows use fsnotify (inotify / ReadDirectoryChangesW). macOS
+// has none: see notifier_darwin.go.
 type notifier interface {
 	Add(path string) error
 	Remove(path string) error

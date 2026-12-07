@@ -11,9 +11,9 @@ import (
 )
 
 // TestReconciliationStartupQueueListsSharedStoreOnce verifies a startup queue
-// over N projects that all need a walk reads the shared collection exactly
-// once: the git-skip checks and the walks share one listing, and nothing
-// lists per project. The shared list is released once the queue finishes.
+// over N projects that were all explicitly rebuilt reads the shared
+// collection exactly once: the walks share one listing, and nothing lists
+// per project. The shared list is released once the queue finishes.
 func TestReconciliationStartupQueueListsSharedStoreOnce(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -32,7 +32,7 @@ func TestReconciliationStartupQueueListsSharedStoreOnce(t *testing.T) {
 		defer func() { cancel(); <-writer.done }()
 		awaitWatchTestSignal(t, writer.started, r.project.Name+" writer start")
 	}
-	// Dirty every checkout so the git receipt cannot skip any walk.
+	// A file each explicit build has to pick up.
 	for _, r := range projects {
 		if err := os.WriteFile(filepath.Join(r.project.Path, "new.go"), []byte("package main\nfunc added() {}\n"), 0644); err != nil {
 			t.Fatal(err)
@@ -41,11 +41,13 @@ func TestReconciliationStartupQueueListsSharedStoreOnce(t *testing.T) {
 	st.lists = 0
 	list := newSharedDocumentList(st)
 	var walks int
-	runStartupReconciliation(ctx, projects, 0, 0,
-		workspaceReconciliationPlannerWithList(list),
+	explicit := func(*workspaceProjectRuntime) indexer.StartupPlan {
+		return indexer.StartupPlan{Kind: indexer.StartupBuild, Reason: "explicit rescan"}
+	}
+	runStartupQueue(ctx, projects, 0, 0, explicit,
 		func(ctx context.Context, r *workspaceProjectRuntime, plan indexer.StartupPlan) error {
 			walks++
-			return workspaceReconciliationWalker(list)(ctx, r, plan)
+			return workspaceStartupRunner(list)(ctx, r, plan)
 		})
 	if walks != len(projects) {
 		t.Fatalf("walks=%d want %d", walks, len(projects))
@@ -73,14 +75,7 @@ func TestReconciliationStartupQueueListsSharedStoreOnce(t *testing.T) {
 		t.Fatal("shared list not released after the queue")
 	}
 
-	// The full queue helper releases on its own and still lists once.
-	st.lists = 0
-	runSharedStartupReconciliation(ctx, projects, 0, 0, st)
-	if st.lists != 1 {
-		t.Fatalf("runSharedStartupReconciliation reads=%d want 1", st.lists)
-	}
-
-	// A live (non-startup) reconcile with no shared list uses its own store.
+	// An explicit build of one project with no shared list uses its own store.
 	st.lists = 0
 	if err := reconcileWorkspaceProject(ctx, projects[0]); err != nil {
 		t.Fatal(err)

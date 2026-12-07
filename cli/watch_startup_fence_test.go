@@ -46,6 +46,7 @@ func (e *startupBlockingEmbedder) Dimensions() int { return 3 }
 func (e *startupBlockingEmbedder) Close() error    { return nil }
 
 func TestDynamicLinkedStartupQuiescesBeforeFatalWithdrawal(t *testing.T) {
+	explicitRescan(t)
 	mainRoot := canonicalPath(t.TempDir())
 	linkedRoot := canonicalPath(t.TempDir())
 	cfg := config.DefaultConfig()
@@ -131,6 +132,7 @@ func TestDynamicLinkedStartupQuiescesBeforeFatalWithdrawal(t *testing.T) {
 }
 
 func TestDynamicLinkedWatcherRegistrationHandoffFencesFatalCleanup(t *testing.T) {
+	explicitRescan(t)
 	mainRoot := canonicalPath(t.TempDir())
 	linkedRoot := canonicalPath(t.TempDir())
 	cfg := config.DefaultConfig()

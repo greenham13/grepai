@@ -41,7 +41,7 @@ func TestStartAddENOSPCFailsAndAbortsWatcher(t *testing.T) {
 		return originalAdd(path)
 	}
 
-	err := w.Start(context.Background())
+	err := w.StartWithWalk(context.Background())
 	var registrationErr *RegistrationError
 	if !errors.As(err, &registrationErr) {
 		t.Fatalf("Start() error = %T %v, want *RegistrationError", err, err)
@@ -88,7 +88,7 @@ func TestStartIgnoresVanishedDirectory(t *testing.T) {
 		return originalAdd(path)
 	}
 
-	if err := w.Start(context.Background()); err != nil {
+	if err := w.StartWithWalk(context.Background()); err != nil {
 		t.Fatalf("Start() error = %v", err)
 	}
 	if err := w.Close(); err != nil {
@@ -103,7 +103,7 @@ func TestStartRootAddENOENTIsFatal(t *testing.T) {
 	defer w.Close()
 	w.addWatch = func(string) error { return syscall.ENOENT }
 
-	err := w.Start(context.Background())
+	err := w.StartWithWalk(context.Background())
 	var registrationErr *RegistrationError
 	if !errors.As(err, &registrationErr) || !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("Start() error = %T %v, want root ENOENT RegistrationError", err, err)
@@ -117,7 +117,7 @@ func TestStartMissingRootFailsAndClosesWatcher(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "missing")
 	w := newTestWatcher(t, root)
 
-	err := w.Start(context.Background())
+	err := w.StartWithWalk(context.Background())
 	var registrationErr *RegistrationError
 	if !errors.As(err, &registrationErr) || !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("Start() error = %T %v, want missing-root RegistrationError", err, err)
@@ -142,7 +142,7 @@ func TestRuntimeDirectoryAddFailurePublishesFatalAndStops(t *testing.T) {
 	w := newTestWatcher(t, root)
 	backendEvents := make(chan fsnotify.Event)
 	w.backendEvents, w.backendErrors = backendEvents, make(chan error)
-	if err := w.Start(context.Background()); err != nil {
+	if err := w.StartWithWalk(context.Background()); err != nil {
 		t.Fatalf("Start() error = %v", err)
 	}
 	defer w.Close()

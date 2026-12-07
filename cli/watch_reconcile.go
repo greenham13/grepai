@@ -141,12 +141,14 @@ func waitReconcile(ctx context.Context, delay time.Duration) bool {
 	}
 }
 
-// runStartupReconciliation is the only workspace startup worker. Plans also
-// wait for the grace period: no git processes or index walks block ready.
-// Path-only plans run first (they are cheap); full walks follow, paced.
-func runStartupReconciliation(ctx context.Context, projects []*workspaceProjectRuntime, delay, pace time.Duration,
-	plan func(context.Context, *workspaceProjectRuntime) indexer.StartupPlan,
-	walk func(context.Context, *workspaceProjectRuntime, indexer.StartupPlan) error) {
+// runStartupQueue is the only workspace startup worker. A start never scans
+// on its own: each project either replays the changes its journal names, or
+// runs the build the user explicitly asked for (plan.Kind StartupBuild), or
+// does nothing. Journal replays run first (they are small); builds follow,
+// paced.
+func runStartupQueue(ctx context.Context, projects []*workspaceProjectRuntime, delay, pace time.Duration,
+	plan func(*workspaceProjectRuntime) indexer.StartupPlan,
+	run func(context.Context, *workspaceProjectRuntime, indexer.StartupPlan) error) {
 	if !waitReconcile(ctx, delay) {
 		return
 	}
@@ -154,48 +156,45 @@ func runStartupReconciliation(ctx context.Context, projects []*workspaceProjectR
 		project *workspaceProjectRuntime
 		plan    indexer.StartupPlan
 	}
-	var pathsQueue, fullQueue []queued
-	skipped := 0
+	var replays, builds []queued
 	for _, project := range projects {
 		if ctx.Err() != nil {
 			return
 		}
-		p := plan(ctx, project)
+		p := plan(project)
 		switch p.Kind {
-		case indexer.StartupSkip:
-			skipped++
-			head := p.HEAD
-			if len(head) > 6 {
-				head = head[:6]
-			}
-			log.Printf("[%s] reconciliation skipped: saved state unchanged (HEAD %s)", project.project.Name, head)
 		case indexer.StartupPaths:
-			pathsQueue = append(pathsQueue, queued{project, p})
-		default:
-			log.Printf("[%s] reconciliation needs a walk: %s", project.project.Name, p.Reason)
-			fullQueue = append(fullQueue, queued{project, p})
+			replays = append(replays, queued{project, p})
+		case indexer.StartupBuild:
+			builds = append(builds, queued{project, p})
 		}
 	}
-	// Pumpkin's runtime parses this exact line and counts one "Initial scan
-	// complete" per queued project, so path-only checks count as queued.
-	log.Printf("reconciliation queued: %d project(s) need a walk, %d skipped via git state", len(fullQueue)+len(pathsQueue), skipped)
-	log.Printf("reconciliation plan: %d full walk(s), %d changed-path check(s)", len(fullQueue), len(pathsQueue))
-	for _, q := range pathsQueue {
+	// Not "startup: no scan;": that line, with the coverage counts, is
+	// printed once when watching begins (workspaceCoverageWriter.announce).
+	log.Printf("startup queue: %d replay(s) of saved changes, %d explicit build(s), %d need no work",
+		len(replays), len(builds), len(projects)-len(replays)-len(builds))
+	if len(builds) > 0 {
+		// Pumpkin's runtime parses this exact line and counts one "Initial
+		// scan complete" per queued project. It is printed only for explicit
+		// builds, each of which really walks its project.
+		log.Printf("reconciliation queued: %d project(s) need a walk, 0 skipped via git state", len(builds))
+	}
+	for _, q := range replays {
 		if ctx.Err() != nil {
 			return
 		}
-		if err := walk(ctx, q.project, q.plan); err != nil && ctx.Err() == nil {
-			log.Printf("[%s] reconciliation failed: %v", q.project.project.Name, err)
+		if err := run(ctx, q.project, q.plan); err != nil && ctx.Err() == nil {
+			log.Printf("[%s] replay of saved changes failed: %v", q.project.project.Name, err)
 		}
 	}
-	for i, q := range fullQueue {
+	for i, q := range builds {
 		if i > 0 && !waitReconcile(ctx, pace) {
 			return
 		}
 		if ctx.Err() != nil {
 			return
 		}
-		if err := walk(ctx, q.project, q.plan); err != nil && ctx.Err() == nil {
+		if err := run(ctx, q.project, q.plan); err != nil && ctx.Err() == nil {
 			log.Printf("[%s] reconciliation failed: %v", q.project.project.Name, err)
 		}
 	}
@@ -240,31 +239,9 @@ func (l *sharedDocumentList) release() {
 	l.listed = false
 }
 
-// workspaceReconciliationPlanner is owned by the single queue worker. It loads
-// the shared collection once, lazily, when a plan first needs the store
-// membership check. Each project checks its snapshot against its documents.
-func workspaceReconciliationPlanner(shared store.VectorStore) func(context.Context, *workspaceProjectRuntime) indexer.StartupPlan {
-	return workspaceReconciliationPlannerWithList(newSharedDocumentList(shared))
-}
-
-func workspaceReconciliationPlannerWithList(list *sharedDocumentList) func(context.Context, *workspaceProjectRuntime) indexer.StartupPlan {
-	return func(ctx context.Context, r *workspaceProjectRuntime) indexer.StartupPlan {
-		if !r.auxiliaryIndexesLoaded {
-			return indexer.StartupPlan{Kind: indexer.StartupFull, Reason: "symbol or RPG index missing"}
-		}
-		prefixed, ok := r.vectorStore.(*projectPrefixStore)
-		if !ok {
-			return r.idx.PlanStartupReconcile(ctx, nil)
-		}
-		return r.idx.PlanStartupReconcile(ctx, func(ctx context.Context) ([]string, error) {
-			return list.forProject(ctx, prefixed)
-		})
-	}
-}
-
-// workspaceReconciliationWalker reconciles one project with the shared
-// listing: only the planned paths, or a full walk.
-func workspaceReconciliationWalker(list *sharedDocumentList) func(context.Context, *workspaceProjectRuntime, indexer.StartupPlan) error {
+// workspaceStartupRunner replays the planned paths, or runs the explicit
+// build with the shared listing.
+func workspaceStartupRunner(list *sharedDocumentList) func(context.Context, *workspaceProjectRuntime, indexer.StartupPlan) error {
 	return func(ctx context.Context, r *workspaceProjectRuntime, plan indexer.StartupPlan) error {
 		if plan.Kind == indexer.StartupPaths {
 			return reconcileWorkspaceProjectPaths(ctx, r, plan.Paths)
@@ -279,92 +256,60 @@ func workspaceReconciliationWalker(list *sharedDocumentList) func(context.Contex
 	}
 }
 
-// runSharedStartupReconciliation runs one startup queue over projects with a
-// single shared collection read, and releases that read when the queue ends.
-func runSharedStartupReconciliation(ctx context.Context, projects []*workspaceProjectRuntime, delay, pace time.Duration, shared store.VectorStore) {
-	list := newSharedDocumentList(shared)
-	defer list.release()
-	runStartupReconciliation(ctx, projects, delay, pace,
-		workspaceReconciliationPlannerWithList(list),
-		workspaceReconciliationWalker(list))
-}
-
-func startWorkspaceReconciliation(ctx context.Context, fence *watchMutationFence, shared store.VectorStore, runtimes map[string]*workspaceProjectRuntime, staleRequests <-chan struct{}, symbolRebuilds <-chan *workspaceProjectRuntime) watchMutationWorker {
+// startWorkspaceStartup runs the startup queue once. Nothing follows it: no
+// periodic walk for projects without live watching and no rebuild walk for an
+// unreadable symbol index. Those are recorded as coverage gaps instead.
+func startWorkspaceStartup(ctx context.Context, fence *watchMutationFence, shared store.VectorStore, runtimes map[string]*workspaceProjectRuntime, onDone func()) watchMutationWorker {
 	projects := make([]*workspaceProjectRuntime, 0, len(runtimes))
 	for _, project := range runtimes {
 		projects = append(projects, project)
 	}
 	sort.Slice(projects, func(i, j int) bool { return projects[i].project.Name < projects[j].project.Name })
-	stale := projectsWithoutLiveWatch(runtimes)
-	fullWalk := func(reason string) func(context.Context, *workspaceProjectRuntime) indexer.StartupPlan {
-		return func(context.Context, *workspaceProjectRuntime) indexer.StartupPlan {
-			return indexer.StartupPlan{Kind: indexer.StartupFull, Reason: reason}
-		}
-	}
-	ownWalk := policyWalk(fence, func(ctx context.Context, r *workspaceProjectRuntime, _ indexer.StartupPlan) error {
-		return reconcileWorkspaceProject(ctx, r)
-	})
 	return startWatchMutationWorker(ctx, fence, func(ctx context.Context) {
 		list := newSharedDocumentList(shared)
-		runStartupReconciliation(ctx, projects,
+		defer list.release()
+		runner := policyWalk(fence, workspaceStartupRunner(list))
+		runStartupQueue(ctx, projects,
 			reconcileDuration("GREPAI_STARTUP_RECONCILE_DELAY", 15*time.Second),
 			reconcileDuration("GREPAI_STARTUP_RECONCILE_PACE", 250*time.Millisecond),
-			workspaceReconciliationPlannerWithList(list), policyWalk(fence, workspaceReconciliationWalker(list)))
-		list.release()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-staleRequests:
-				runStartupReconciliation(ctx, stale, 0,
-					reconcileDuration("GREPAI_STARTUP_RECONCILE_PACE", 250*time.Millisecond),
-					fullWalk("live watch unavailable"), ownWalk)
-			case r := <-symbolRebuilds:
-				rebuildSymbolIndex(ctx, r, ownWalk)
-			}
-		}
+			func(r *workspaceProjectRuntime) indexer.StartupPlan { return r.idx.PlanStartup(r.rebuild) },
+			func(ctx context.Context, r *workspaceProjectRuntime, plan indexer.StartupPlan) error {
+				err := runner(ctx, r, plan)
+				if onDone != nil {
+					onDone()
+				}
+				return err
+			})
 	})
 }
 
-// rebuildSymbolIndex fully walks a project whose symbol index could not be
-// read; every traced file is extracted again into the emptied index.
-func rebuildSymbolIndex(ctx context.Context, r *workspaceProjectRuntime, walk func(context.Context, *workspaceProjectRuntime, indexer.StartupPlan) error) {
-	runStartupReconciliation(ctx, []*workspaceProjectRuntime{r}, 0, 0,
-		func(context.Context, *workspaceProjectRuntime) indexer.StartupPlan {
-			return indexer.StartupPlan{Kind: indexer.StartupFull, Reason: "symbol index unreadable"}
-		},
-		walk)
-}
-
-// reconcileWorkspaceProject walks one project, listing its documents from its
-// own store. Live (non-startup) reconciles use this path.
+// reconcileWorkspaceProject walks one project for an explicit build, listing
+// its documents from its own store.
 func reconcileWorkspaceProject(ctx context.Context, r *workspaceProjectRuntime) error {
 	return reconcileWorkspaceProjectWithDocuments(ctx, r, nil)
 }
 
-// reconcileWorkspaceProjectWithDocuments walks one project. A nil list means
-// the project's own store listing; the startup queue supplies a shared one.
+// reconcileWorkspaceProjectWithDocuments is the explicit build of one
+// project. A nil list means the project's own store listing; the startup
+// queue supplies a shared one.
 func reconcileWorkspaceProjectWithDocuments(ctx context.Context, r *workspaceProjectRuntime, list func(context.Context) ([]string, error)) error {
-	before := indexer.ReadScanStart(ctx, r.project.Path)
 	apply := func(run func() error) error { return r.applyReconcile(ctx, run) }
 	stats, err := r.idx.ReconcileWithDocuments(ctx, list, apply, r.reconcileSymbols(ctx))
 	if err != nil {
 		return err
 	}
-	return r.finishReconcile(ctx, before, stats, true)
+	return r.finishReconcile(ctx, stats, true)
 }
 
-// reconcileWorkspaceProjectPaths checks only the paths the startup plan
-// named; no other file in the project is listed, read or hashed.
+// reconcileWorkspaceProjectPaths rechecks only the journaled paths; no other
+// file in the project is listed, read or hashed.
 func reconcileWorkspaceProjectPaths(ctx context.Context, r *workspaceProjectRuntime, paths []string) error {
-	before := indexer.ReadScanStart(ctx, r.project.Path)
 	apply := func(run func() error) error { return r.applyReconcile(ctx, run) }
 	stats, err := r.idx.ReconcilePaths(ctx, paths, apply, r.reconcileSymbols(ctx))
 	if err != nil {
 		return err
 	}
-	log.Printf("[%s] checking %d changed path(s)", r.project.Name, len(paths))
-	return r.finishReconcile(ctx, before, stats, false)
+	return r.finishReconcile(ctx, stats, false)
 }
 
 // reconcileSymbols keeps the symbol store in step with each reconciled file.
@@ -401,10 +346,11 @@ func (r *workspaceProjectRuntime) reconcileSymbols(ctx context.Context) func(str
 	}
 }
 
-// finishReconcile persists stores and, when every file succeeded, writes the
-// receipt. fullScope also re-checks every symbol-indexed file against the
-// scan rules; a path-only check leaves the rules unchanged by construction.
-func (r *workspaceProjectRuntime) finishReconcile(ctx context.Context, before indexer.GitScanState, stats *indexer.IndexStats, fullScope bool) error {
+// finishReconcile persists stores. fullScope is an explicit build: it also
+// re-checks every symbol-indexed file against the scan rules and then writes
+// the coverage record, clearing earlier gaps. A journal replay leaves the
+// record as it is and never reports a scan.
+func (r *workspaceProjectRuntime) finishReconcile(ctx context.Context, stats *indexer.IndexStats, fullScope bool) error {
 	apply := func(run func() error) error { return r.applyReconcile(ctx, run) }
 	changed := stats.FilesIndexed > 0 || stats.ChunksCreated > 0 || stats.FilesRemoved > 0
 	err := apply(func() error {
@@ -433,29 +379,35 @@ func (r *workspaceProjectRuntime) finishReconcile(ctx context.Context, before in
 		if err := r.idx.WriteScanSnapshot(ctx); err != nil {
 			return err
 		}
-		// Persisted above; startup walks every changed project in turn and
-		// must not keep each one's index. A later event loads it again.
+		// Persisted above; an explicit build of many projects must not keep
+		// each one's index. A later event loads it again.
 		r.symbolStore.ReleaseIfIdle(0)
 		return nil
 	})
 	if err != nil {
 		return err
 	}
-	// A receipt is only written after vector, symbol and RPG stores succeeded.
-	// A file that failed to embed has no document and no snapshot entry, so a
-	// receipt would let later starts skip it until git changes.
-	if stats.FilesFailed == 0 {
-		if err := r.idx.CompleteGitScan(ctx, before); err != nil {
-			return err
-		}
-	}
-	// Pumpkin reads indexed + skipped as the project's file count, so a
-	// path-only check reports every other indexed file as unchanged.
-	skipped := stats.FilesSkipped
 	if !fullScope {
-		skipped = max(0, r.idx.IndexedFileCount()-stats.FilesIndexed)
+		if r.publishCoverage != nil {
+			r.publishCoverage()
+		}
+		log.Printf("[%s] replayed %d saved change(s): %d indexed, %d removed, %d unchanged, %d failed",
+			r.project.Name, stats.FilesIndexed+stats.FilesRemoved+stats.FilesSkipped+stats.FilesFailed,
+			stats.FilesIndexed, stats.FilesRemoved, stats.FilesSkipped, stats.FilesFailed)
+		return nil
+	}
+	// The record is written only after vector, symbol and RPG stores
+	// succeeded. Files that failed to embed are disclosed in it.
+	if err := r.idx.MarkBuilt(stats.FilesFailed); err != nil {
+		return err
+	}
+	if err := r.recordLiveGaps(); err != nil {
+		return err
+	}
+	if r.publishCoverage != nil {
+		r.publishCoverage()
 	}
 	log.Printf("[%s] Initial scan complete: %d files indexed, %d chunks created, %d files removed, %d skipped, %d failed (took %s)",
-		r.project.Name, stats.FilesIndexed, stats.ChunksCreated, stats.FilesRemoved, skipped, stats.FilesFailed, stats.Duration.Round(time.Millisecond))
+		r.project.Name, stats.FilesIndexed, stats.ChunksCreated, stats.FilesRemoved, stats.FilesSkipped, stats.FilesFailed, stats.Duration.Round(time.Millisecond))
 	return nil
 }

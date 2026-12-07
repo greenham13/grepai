@@ -67,9 +67,9 @@ func TestReconciliationLiveEventsDuringGrace(t *testing.T) {
 	awaitWatchTestSignal(t, writer.started, "project writer start")
 	var walks atomic.Int32
 	queued := startWatchMutationWorker(ctx, fence, func(ctx context.Context) {
-		runStartupReconciliation(ctx, []*workspaceProjectRuntime{r}, time.Hour, 0,
-			func(context.Context, *workspaceProjectRuntime) indexer.StartupPlan {
-				return indexer.StartupPlan{Kind: indexer.StartupFull}
+		runStartupQueue(ctx, []*workspaceProjectRuntime{r}, time.Hour, 0,
+			func(*workspaceProjectRuntime) indexer.StartupPlan {
+				return indexer.StartupPlan{Kind: indexer.StartupBuild}
 			},
 			func(context.Context, *workspaceProjectRuntime, indexer.StartupPlan) error { walks.Add(1); return nil })
 	})
@@ -138,9 +138,9 @@ func TestReconciliationPacedSequentialWalks(t *testing.T) {
 	var completed atomic.Int32
 	go func() {
 		defer close(done)
-		runStartupReconciliation(ctx, projects, 0, pace,
-			func(context.Context, *workspaceProjectRuntime) indexer.StartupPlan {
-				return indexer.StartupPlan{Kind: indexer.StartupFull}
+		runStartupQueue(ctx, projects, 0, pace,
+			func(*workspaceProjectRuntime) indexer.StartupPlan {
+				return indexer.StartupPlan{Kind: indexer.StartupBuild}
 			},
 			func(ctx context.Context, r *workspaceProjectRuntime, plan indexer.StartupPlan) error {
 				if active.Add(1) != 1 {
@@ -199,7 +199,60 @@ func TestReconciliationDelayAndPaceConfig(t *testing.T) {
 	}
 }
 
-func TestReconciliationInitializesWatchBeforeScan(t *testing.T) {
+// prebuildWorkspaceProject runs the explicit build of one project the way
+// `watch --workspace --rescan` does, then stops everything. What it leaves on
+// disk is what a later start without a rescan has to work from.
+func prebuildWorkspaceProject(t *testing.T, ws *config.Workspace, project config.ProjectEntry, shared store.VectorStore) {
+	t.Helper()
+	backend, err := watcher.NewBackend()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backend.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	r, w, err := initializeWorkspaceRuntimeMode(ctx, ws, project, &noOpEmbedder{}, shared, backend, true, true)
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	writer := startWorkspaceProjectWriter(ctx, newWatchMutationFence(), r)
+	result := make(chan error, 1)
+	go func() { result <- reconcileWorkspaceProject(ctx, r) }()
+	buildErr := awaitWatchTestValue(t, result, "explicit build")
+	cancel()
+	<-writer.done
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.symbolStore.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if buildErr != nil {
+		t.Fatal(buildErr)
+	}
+}
+
+// forbidGitOnPath puts a git that records every call first on PATH.
+func forbidGitOnPath(t *testing.T) func() string {
+	t.Helper()
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "calls.log")
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte("#!/bin/sh\necho \"$@\" >> '"+logPath+"'\nexit 1\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	return func() string {
+		raw, err := os.ReadFile(logPath)
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+}
+
+// A workspace start leaves a project nobody built alone: no index writes, no
+// files created in it, no watcher, and no git.
+func TestWorkspaceStartLeavesUnbuiltProjectDormant(t *testing.T) {
 	root := t.TempDir()
 	if err := os.WriteFile(filepath.Join(root, "main.go"), []byte("package main\nfunc main() {}\n"), 0644); err != nil {
 		t.Fatal(err)
@@ -209,38 +262,114 @@ func TestReconciliationInitializesWatchBeforeScan(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer backend.Close()
-	shared := store.NewGOBStore(filepath.Join(t.TempDir(), "shared.gob"))
+	gitCalls := forbidGitOnPath(t)
+	shared := &reconcileCountingStore{VectorStore: store.NewGOBStore(filepath.Join(t.TempDir(), "shared.gob"))}
+	r, w, err := initializeWorkspaceRuntime(context.Background(), &config.Workspace{Name: "test"}, config.ProjectEntry{Name: "project", Path: root}, &noOpEmbedder{}, shared, backend, true)
+	var dormant *projectDormantError
+	if !errors.As(err, &dormant) || r != nil || w != nil {
+		t.Fatalf("unbuilt project got a runtime: r=%v w=%v err=%v", r, w, err)
+	}
+	if dormant.coverage.State != indexer.CoverageUnbuilt {
+		t.Fatalf("coverage = %+v", dormant.coverage)
+	}
+	if _, err := os.Stat(filepath.Join(root, ".grepai")); !os.IsNotExist(err) {
+		t.Fatalf("start created files in an unbuilt project: %v", err)
+	}
+	if docs, err := shared.VectorStore.ListDocuments(context.Background()); err != nil || len(docs) != 0 {
+		t.Fatalf("start indexed an unbuilt project: %v %v", docs, err)
+	}
+	if shared.lists != 0 || gitCalls() != "" {
+		t.Fatalf("start listed the store %d time(s), git calls: %q", shared.lists, gitCalls())
+	}
+}
+
+// The explicit build indexes; the next start (no rescan) registers the saved
+// directories and rules, lists nothing, runs no git, reads no source file,
+// and says the index is stale instead of fresh. Live changes still index.
+func TestWorkspaceRestartAfterExplicitBuildScansNothing(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "pkg"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	for name, text := range map[string]string{"main.go": "package main\nfunc main() {}\n", "pkg/a.go": "package pkg\nfunc A() {}\n"} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte(text), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ws := &config.Workspace{Name: "test"}
+	project := config.ProjectEntry{Name: "project", Path: root}
+	counted := &reconcileCountingStore{VectorStore: store.NewGOBStore(filepath.Join(t.TempDir(), "shared.gob"))}
+	shared := &reconcileObservedStore{VectorStore: counted, saved: make(chan string, 8)}
+	prebuildWorkspaceProject(t, ws, project, shared)
+	if c, err := indexer.ReadCoverage(root); err != nil || c.State != indexer.CoverageComplete {
+		t.Fatalf("explicit build coverage = %+v, %v", c, err)
+	}
+	builtDoc, err := shared.GetDocument(context.Background(), "test/project/main.go")
+	if err != nil || builtDoc == nil {
+		t.Fatalf("explicit build did not index main.go: %v %v", builtDoc, err)
+	}
+
+	// While no watcher runs: one file edited, one deleted, one created.
+	if err := os.WriteFile(filepath.Join(root, "main.go"), []byte("package main\nfunc main() { println(1) }\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(root, "pkg", "a.go")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "unseen.go"), []byte("package main\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	counted.lists = 0
+	for len(shared.saved) > 0 {
+		<-shared.saved
+	}
+	gitCalls := forbidGitOnPath(t)
+	buf := captureLog(t)
+
+	backend, err := watcher.NewBackend()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backend.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	ws := &config.Workspace{Name: "test"}
-	r, w, err := initializeWorkspaceRuntime(ctx, ws, config.ProjectEntry{Name: "project", Path: root}, &noOpEmbedder{}, shared, backend, true)
+	r, w, err := initializeWorkspaceRuntime(ctx, ws, project, &noOpEmbedder{}, shared, backend, true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer w.Close()
-	docs, err := shared.ListDocuments(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(docs) != 0 {
-		t.Fatal("startup indexed files before returning the live watcher")
-	}
-	if _, err := os.Stat(filepath.Join(root, ".grepai", "scan-snapshot.gob")); !os.IsNotExist(err) {
-		t.Fatalf("startup wrote scan snapshot: %v", err)
-	}
 	writer := startWorkspaceProjectWriter(ctx, newWatchMutationFence(), r)
 	defer func() { cancel(); <-writer.done }()
-	result := make(chan error, 1)
-	go func() { result <- reconcileWorkspaceProject(ctx, r) }()
-	if err := awaitWatchTestValue(t, result, "deferred scan"); err != nil {
+	awaitWatchTestSignal(t, writer.started, "project writer start")
+	ran := 0
+	runStartupQueue(ctx, []*workspaceProjectRuntime{r}, 0, 0,
+		func(r *workspaceProjectRuntime) indexer.StartupPlan { return r.idx.PlanStartup(r.rebuild) },
+		func(context.Context, *workspaceProjectRuntime, indexer.StartupPlan) error { ran++; return nil })
+
+	if ran != 0 || counted.lists != 0 || gitCalls() != "" {
+		t.Fatalf("restart did work: ran=%d store listings=%d git=%q", ran, counted.lists, gitCalls())
+	}
+	after, err := shared.GetDocument(ctx, "test/project/main.go")
+	if err != nil || after == nil || after.Hash != builtDoc.Hash {
+		t.Fatalf("restart re-read a source file nothing named: %v %v", after, err)
+	}
+	if doc, err := shared.GetDocument(ctx, "test/project/pkg/a.go"); err != nil || doc == nil {
+		t.Fatalf("restart noticed a deletion, so it looked at the tree: %v %v", doc, err)
+	}
+	c := r.idx.Coverage()
+	if c.State != indexer.CoverageStale || !c.HasGap(indexer.GapUnobservedWindow) {
+		t.Fatalf("restart did not disclose the unobserved window: %+v", c)
+	}
+	if strings.Contains(buf.String(), "Initial scan complete") || strings.Contains(buf.String(), "reconciliation queued") {
+		t.Fatalf("restart reported a scan:\n%s", buf.String())
+	}
+
+	// A live change in a saved directory is still indexed.
+	if err := os.WriteFile(filepath.Join(root, "pkg", "b.go"), []byte("package pkg\nfunc B() {}\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	docs, err = shared.ListDocuments(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(docs) != 1 || docs[0] != "test/project/main.go" {
-		t.Fatalf("documents=%v", docs)
+	if path := awaitWatchTestValue(t, shared.saved, "live change indexed after restart"); path != "test/project/pkg/b.go" {
+		t.Fatalf("indexed %s", path)
 	}
 }
 
@@ -285,35 +414,41 @@ func gitReconcileRuntime(t *testing.T, name string, shared store.VectorStore) *w
 	r.scanner = indexer.NewScanner(root, ignore)
 	r.vectorStore = &projectPrefixStore{store: shared, workspaceName: "test", projectName: name, projectPath: root}
 	r.idx = indexer.NewIndexer(root, r.vectorStore, &noOpEmbedder{}, indexer.NewChunker(512, 50), r.scanner, time.Time{})
+	// The explicit build, without the writer goroutine.
 	ctx := context.Background()
-	before, err := indexer.ReadGitScanState(ctx, root)
+	if err := os.MkdirAll(config.GetConfigDir(root), 0755); err != nil {
+		t.Fatal(err)
+	}
+	stats, err := r.idx.Reconcile(ctx, func(run func() error) error { return run() }, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.idx.Reconcile(ctx, func(run func() error) error { return run() }, nil); err != nil {
+	if err := r.idx.WriteScanSnapshot(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.idx.CompleteGitScan(ctx, before); err != nil {
+	if err := r.idx.MarkBuilt(stats.FilesFailed); err != nil {
 		t.Fatal(err)
 	}
-	r.auxiliaryIndexesLoaded = true
 	return r
 }
 
-func TestReconciliationSharedDocumentSnapshot(t *testing.T) {
+// The startup plan is made from saved state. It never reads the shared
+// collection, whatever state the store is in: an emptied store is not
+// detected, and the record says membership is unverified.
+func TestStartupPlanNeverListsSharedStore(t *testing.T) {
 	for _, mode := range []string{"unchanged", "partial", "empty", "error"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			st := &reconcileCountingStore{VectorStore: store.NewGOBStore(filepath.Join(t.TempDir(), "shared.gob"))}
 			one := gitReconcileRuntime(t, "one", st)
 			two := gitReconcileRuntime(t, "two", st)
-			if mode == "partial" {
+			switch mode {
+			case "partial":
 				if err := st.DeleteDocument(ctx, "test/two/main.go"); err != nil {
 					t.Fatal(err)
 				}
-			}
-			if mode == "empty" {
-				docs, err := st.ListDocuments(ctx)
+			case "empty":
+				docs, err := st.VectorStore.ListDocuments(ctx)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -322,19 +457,20 @@ func TestReconciliationSharedDocumentSnapshot(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-			}
-			if mode == "error" {
+			case "error":
 				st.listErr = errors.New("store down")
 			}
 			st.lists = 0
-			plan := workspaceReconciliationPlanner(st)
-			skippedOne := plan(ctx, one).Kind == indexer.StartupSkip
-			skippedTwo := plan(ctx, two).Kind == indexer.StartupSkip
-			if st.lists != 1 {
-				t.Fatalf("shared document reads=%d want 1", st.lists)
+			for _, r := range []*workspaceProjectRuntime{one, two} {
+				if plan := r.idx.PlanStartup(false); plan.Kind != indexer.StartupNone {
+					t.Fatalf("[%s] plan = %+v", r.project.Name, plan)
+				}
+				if c := r.idx.Coverage(); c.StoreMembership != "unverified" {
+					t.Fatalf("[%s] coverage claims store membership: %+v", r.project.Name, c)
+				}
 			}
-			if skippedOne != (mode == "unchanged" || mode == "partial") || skippedTwo != (mode == "unchanged") {
-				t.Fatalf("skips one=%v two=%v mode=%s", skippedOne, skippedTwo, mode)
+			if st.lists != 0 {
+				t.Fatalf("shared document reads=%d want 0", st.lists)
 			}
 		})
 	}
@@ -342,9 +478,9 @@ func TestReconciliationSharedDocumentSnapshot(t *testing.T) {
 
 func TestReconciliationFailedWalkKeepsQueueMoving(t *testing.T) {
 	var calls int
-	runStartupReconciliation(context.Background(), []*workspaceProjectRuntime{{}, {}}, 0, 0,
-		func(context.Context, *workspaceProjectRuntime) indexer.StartupPlan {
-			return indexer.StartupPlan{Kind: indexer.StartupFull}
+	runStartupQueue(context.Background(), []*workspaceProjectRuntime{{}, {}}, 0, 0,
+		func(*workspaceProjectRuntime) indexer.StartupPlan {
+			return indexer.StartupPlan{Kind: indexer.StartupBuild}
 		},
 		func(context.Context, *workspaceProjectRuntime, indexer.StartupPlan) error {
 			calls++
@@ -449,36 +585,30 @@ func (e *poisonFileEmbedder) EmbedBatch(ctx context.Context, texts []string) ([]
 	return e.noOpEmbedder.EmbedBatch(ctx, texts)
 }
 
-// A walk that could not embed a file must not grant the git receipt, or the
-// next start skips the walk and the file stays unindexed until git changes.
-func TestReconcileWithFailedFileWithholdsGitReceipt(t *testing.T) {
+// An explicit build that could not embed a file still completes, and the
+// record names the failure instead of reporting a complete index.
+func TestExplicitBuildWithFailedFileDisclosesIt(t *testing.T) {
 	shared := store.NewGOBStore(filepath.Join(t.TempDir(), "shared.gob"))
 	r := gitReconcileRuntime(t, "project", shared)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	if _, ok := r.idx.CanSkipReconciliation(ctx); !ok {
-		t.Fatal("fixture did not grant a receipt")
+	if c := r.idx.Coverage(); c.State != indexer.CoverageComplete {
+		t.Fatalf("fixture coverage = %+v", c)
 	}
 	root := r.project.Path
 	if err := os.WriteFile(filepath.Join(root, "bad.go"), []byte("package main\n// POISON\n"), 0644); err != nil {
 		t.Fatal(err)
-	}
-	for _, args := range [][]string{{"add", "."}, {"-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-m", "bad"}} {
-		cmd := exec.Command("git", append([]string{"-C", root}, args...)...)
-		cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
-		if output, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %v\n%s", args, err, output)
-		}
 	}
 	r.idx = indexer.NewIndexer(root, r.vectorStore, &poisonFileEmbedder{}, indexer.NewChunker(512, 50), r.scanner, time.Time{})
 	writer := startWorkspaceProjectWriter(ctx, newWatchMutationFence(), r)
 	defer func() { cancel(); <-writer.done }()
 	result := make(chan error, 1)
 	go func() { result <- reconcileWorkspaceProject(ctx, r) }()
-	if err := awaitWatchTestValue(t, result, "reconcile with failed file"); err != nil {
+	if err := awaitWatchTestValue(t, result, "build with failed file"); err != nil {
 		t.Fatalf("one unembeddable file failed the project walk: %v", err)
 	}
-	if _, ok := r.idx.CanSkipReconciliation(ctx); ok {
-		t.Fatal("walk with a failed file granted a git receipt")
+	c := r.idx.Coverage()
+	if !c.Built || c.State != indexer.CoverageStale || !c.HasGap(indexer.GapBuildIncomplete) {
+		t.Fatalf("failed file not disclosed: %+v", c)
 	}
 }

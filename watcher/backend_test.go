@@ -19,7 +19,7 @@ func newSharedTestWatcher(t *testing.T, backend *Backend, root string) *Watcher 
 		t.Fatalf("NewIgnoreMatcher() error = %v", err)
 	}
 	w := NewWatcherWithBackend(root, ignore, 0, backend)
-	if err := w.Start(context.Background()); err != nil {
+	if err := w.StartWithWalk(context.Background()); err != nil {
 		t.Fatalf("Start(%s) error = %v", root, err)
 	}
 	return w
@@ -42,14 +42,27 @@ func awaitEvent(t *testing.T, w *Watcher, wantPath string) {
 	}
 }
 
-func expectNoEvent(t *testing.T, w *Watcher, wait time.Duration) {
+// expectNoEvent fails on any event for a path other than own. One file write
+// is a create and a modify; with no debounce the second can arrive after the
+// first was already awaited, so the watcher's own paths are not a failure.
+func expectNoEvent(t *testing.T, w *Watcher, wait time.Duration, own ...string) {
 	t.Helper()
-	select {
-	case ev := <-w.Events():
-		t.Fatalf("watcher %s received unexpected event %+v", w.root, ev)
-	case err := <-w.Errors():
-		t.Fatalf("watcher %s reported fatal error: %v", w.root, err)
-	case <-time.After(wait):
+	deadline := time.After(wait)
+	for {
+		select {
+		case ev := <-w.Events():
+			mine := false
+			for _, path := range own {
+				mine = mine || ev.Path == path
+			}
+			if !mine {
+				t.Fatalf("watcher %s received unexpected event %+v", w.root, ev)
+			}
+		case err := <-w.Errors():
+			t.Fatalf("watcher %s reported fatal error: %v", w.root, err)
+		case <-deadline:
+			return
+		}
 	}
 }
 
@@ -90,7 +103,7 @@ func TestSharedBackendRoutesEventsToTheOwningRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	awaitEvent(t, b, "only-b.go")
-	expectNoEvent(t, a, 200*time.Millisecond)
+	expectNoEvent(t, a, 200*time.Millisecond, "only-a.go")
 }
 
 func TestSharedBackendNestedRootReceivesEventsWithItsParent(t *testing.T) {
@@ -283,7 +296,7 @@ func TestSharedWatcherFailedStartReleasesPartialWatches(t *testing.T) {
 		}
 		return original(path)
 	}
-	if err := w.Start(context.Background()); err == nil {
+	if err := w.StartWithWalk(context.Background()); err == nil {
 		t.Fatal("Start succeeded despite ENOSPC")
 	}
 	backend.mu.RLock()
@@ -308,7 +321,7 @@ func TestSubscribeToClosedBackendFailsFast(t *testing.T) {
 		t.Fatal(err)
 	}
 	w := NewWatcherWithBackend(root, ignore, 0, backend)
-	if err := w.Start(context.Background()); err == nil {
+	if err := w.StartWithWalk(context.Background()); err == nil {
 		t.Fatal("Start on a closed backend must fail at registration")
 	}
 }

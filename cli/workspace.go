@@ -190,6 +190,16 @@ func runWorkspaceStatus(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("failed to load workspace config: %w", err)
 	}
+	if workspaceStatusCoverageJSON {
+		if len(args) == 0 || cfg == nil {
+			return fmt.Errorf("--coverage-json requires a configured workspace name")
+		}
+		ws, err := cfg.GetWorkspace(args[0])
+		if err != nil {
+			return err
+		}
+		return printWorkspaceCoverage(ws.Name)
+	}
 
 	if cfg == nil || len(cfg.Workspaces) == 0 {
 		fmt.Println("No workspaces configured.")

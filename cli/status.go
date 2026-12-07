@@ -442,6 +442,15 @@ func runStatus(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
+	// The coverage record needs neither the config nor the store.
+	if statusCoverageJSON {
+		coverage, _, err := projectCoverageNow(projectRoot)
+		if err != nil {
+			return err
+		}
+		return printJSON(coverage)
+	}
+
 	// Load configuration
 	cfg, err := config.Load(projectRoot)
 	if err != nil {
@@ -500,6 +509,11 @@ func runStatus(cmd *cobra.Command, args []string) error {
 
 	if !useUI {
 		fmt.Print(renderStatusSummary(cfg, indexStats, watchStatus))
+		coverage, _, err := projectCoverageNow(projectRoot)
+		if err != nil {
+			return err
+		}
+		fmt.Print(renderCoverageSummary(coverage))
 		return nil
 	}
 

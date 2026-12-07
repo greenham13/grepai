@@ -160,25 +160,41 @@ func TestPathPolicyFactoryErrorAndCapture(t *testing.T) {
 	}
 }
 
-func TestPathPolicyGitReceiptScopeAndDynamicExclusions(t *testing.T) {
+// A changed path-policy selection is a changed scan scope. A restart does not
+// rescan for it: it discloses the gap and drops the indexed files the new
+// selection excludes, decided from the saved snapshot alone.
+func TestPathPolicyScopeChangeIsDisclosedAndPrunesWithoutScan(t *testing.T) {
 	var excluded atomic.Bool
 	p := &testPolicy{scope: "selection-a", exclude: func(path string) (bool, error) { return excluded.Load() && path == "main.go", nil }}
 	policyFixture(t, p)
-	idx, _, _ := gitReconcileFixture(t)
-	if !runGitReconcile(t, idx) {
-		t.Fatal("initial walk missing")
+	idx, st, walks := gitReconcileFixture(t)
+	explicitBuild(t, idx)
+	if err := idx.RecordRestart(); err != nil {
+		t.Fatal(err)
 	}
-	if _, skip := idx.CanSkipReconciliation(context.Background()); !skip {
-		t.Fatal("unchanged scope lost fast skip")
+	if idx.Coverage().HasGap(GapScopeChanged) {
+		t.Fatal("unchanged selection reported a scope change")
 	}
 	excluded.Store(true)
-	if _, skip := idx.CanSkipReconciliation(context.Background()); skip {
-		t.Fatal("dynamic exclusion reused receipt")
-	}
-	excluded.Store(false)
 	p.scope = "selection-b"
-	if _, skip := idx.CanSkipReconciliation(context.Background()); skip {
-		t.Fatal("changed selection reused receipt")
+	if err := idx.RecordRestart(); err != nil {
+		t.Fatal(err)
+	}
+	if !idx.Coverage().HasGap(GapScopeChanged) {
+		t.Fatalf("changed selection not disclosed: %+v", idx.Coverage())
+	}
+	removed, err := idx.PruneExcluded(func(path string) error { return idx.RemoveFile(context.Background(), path) })
+	if err != nil || removed != 1 {
+		t.Fatalf("removed=%d err=%v", removed, err)
+	}
+	if _, ok := st.documents["main.go"]; ok {
+		t.Fatal("newly excluded file stayed indexed")
+	}
+	if _, ok := st.documents["other.go"]; !ok {
+		t.Fatal("allowed file was removed")
+	}
+	if walks.Load() != 1 {
+		t.Fatalf("scope change walked the project: walks=%d", walks.Load())
 	}
 }
 

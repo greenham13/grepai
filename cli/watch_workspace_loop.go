@@ -22,8 +22,7 @@ type workspaceWatchLoop struct {
 	signals           <-chan os.Signal
 	stops             <-chan struct{}
 	persistence       *workspacePersistence
-	reconcileTicks    <-chan time.Time
-	reconcileStale    chan<- struct{}
+	coverage          *workspaceCoverageWriter
 	releaseTicks      <-chan time.Time
 	symbolIdle        time.Duration
 	stopForwarders    func()
@@ -66,17 +65,6 @@ func (l *workspaceWatchLoop) gracefulShutdown(message string) error {
 		}
 	})
 	return nil
-}
-
-// projectsWithoutLiveWatch lists the runtimes whose watch registration failed.
-func projectsWithoutLiveWatch(runtimes map[string]*workspaceProjectRuntime) []*workspaceProjectRuntime {
-	var stale []*workspaceProjectRuntime
-	for _, runtime := range runtimes {
-		if runtime.watcher == nil {
-			stale = append(stale, runtime)
-		}
-	}
-	return stale
 }
 
 // A project's symbol index stays in memory this long after its last use.
@@ -134,13 +122,10 @@ func runWorkspaceWatchLoop(l *workspaceWatchLoop) error {
 				}
 				return fatal
 			}
+			// Pending counts and gaps change with index mutations only.
+			l.coverage.refresh()
 		case <-l.releaseTicks:
 			releaseIdleSymbolStores(l.runtimes, l.symbolIdle)
-		case <-l.reconcileTicks:
-			select {
-			case l.reconcileStale <- struct{}{}:
-			default:
-			}
 		case err := <-l.fence.workerErrors:
 			l.fence.failWithCause(err, func() { abortWatchSources(l.watchers) }, l.withdrawReadiness)
 			if l.stopForwarders != nil {

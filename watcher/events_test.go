@@ -13,7 +13,9 @@ import (
 	"github.com/fsnotify/fsnotify"
 )
 
-func TestCreateDirectoryNamedLikeSourceRegistersDescendants(t *testing.T) {
+// A new directory is registered even when its name looks like a source file,
+// and only that directory: what it already holds is not listed.
+func TestCreateDirectoryNamedLikeSourceRegistersOnlyItself(t *testing.T) {
 	root := t.TempDir()
 	w := newTestWatcher(t, root)
 	defer w.Close()
@@ -30,8 +32,8 @@ func TestCreateDirectoryNamedLikeSourceRegistersDescendants(t *testing.T) {
 	if err := w.handleEvent(fsnotify.Event{Name: generated, Op: fsnotify.Create}); err != nil {
 		t.Fatalf("handleEvent() error = %v", err)
 	}
-	if !added[generated] || !added[child] {
-		t.Fatalf("registered paths = %#v, want generated.go and child directories", added)
+	if !added[generated] || len(added) != 1 {
+		t.Fatalf("registered paths = %#v, want generated.go alone", added)
 	}
 }
 
@@ -56,7 +58,7 @@ func TestCreateStatFailuresPublishFatal(t *testing.T) {
 			w.statPath = func(string) (fs.FileInfo, error) { return nil, cause }
 			events := make(chan fsnotify.Event)
 			w.backendEvents, w.backendErrors = events, make(chan error)
-			if err := w.Start(context.Background()); err != nil {
+			if err := w.StartWithWalk(context.Background()); err != nil {
 				t.Fatal(err)
 			}
 			events <- fsnotify.Event{Name: filepath.Join(root, "newdir"), Op: fsnotify.Create}
@@ -86,7 +88,7 @@ func TestRelativePathFailurePublishesFatal(t *testing.T) {
 	w := newTestWatcher(t, root)
 	events := make(chan fsnotify.Event)
 	w.backendEvents, w.backendErrors = events, make(chan error)
-	if err := w.Start(context.Background()); err != nil {
+	if err := w.StartWithWalk(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	w.relPath = func(string, string) (string, error) { return "", syscall.EIO }
@@ -103,7 +105,7 @@ func TestRelativePathFailurePublishesFatal(t *testing.T) {
 func TestFullEventQueueAppliesBackpressure(t *testing.T) {
 	root := t.TempDir()
 	w := newTestWatcher(t, root)
-	if err := w.Start(context.Background()); err != nil {
+	if err := w.StartWithWalk(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	defer w.Close()
@@ -153,7 +155,7 @@ func TestUnexpectedBackendChannelClosureIsFatal(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newTestWatcher(t, t.TempDir())
 			closeBackend := tc.set(w)
-			if err := w.Start(context.Background()); err != nil {
+			if err := w.StartWithWalk(context.Background()); err != nil {
 				t.Fatal(err)
 			}
 			closeBackend()
@@ -172,7 +174,7 @@ func TestBackendClosureAfterContextCancellationIsClean(t *testing.T) {
 	events := make(chan fsnotify.Event)
 	w.backendEvents, w.backendErrors = events, make(chan error)
 	ctx, cancel := context.WithCancel(context.Background())
-	if err := w.Start(ctx); err != nil {
+	if err := w.StartWithWalk(ctx); err != nil {
 		t.Fatal(err)
 	}
 	cancel()
@@ -190,7 +192,7 @@ func TestUnderlyingFSNotifyErrorPublishesFatalAndStops(t *testing.T) {
 	w := newTestWatcher(t, t.TempDir())
 	backendErrors := make(chan error)
 	w.backendEvents, w.backendErrors = make(chan fsnotify.Event), backendErrors
-	if err := w.Start(context.Background()); err != nil {
+	if err := w.StartWithWalk(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	defer w.Close()

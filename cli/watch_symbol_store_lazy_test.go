@@ -58,13 +58,14 @@ func TestWorkspaceWatcherHoldsSymbolIndexesOnlyWhileInUse(t *testing.T) {
 		if err := prior.Persist(ctx); err != nil {
 			t.Fatal(err)
 		}
+		prebuildWorkspaceProject(t, ws, config.ProjectEntry{Name: name, Path: root}, shared)
 		r, w, err := initializeWorkspaceRuntime(ctx, ws, config.ProjectEntry{Name: name, Path: root}, &noOpEmbedder{}, shared, backend, true)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer w.Close()
-		if !r.auxiliaryIndexesLoaded {
-			t.Fatalf("%s: existing symbol index not reported as present", name)
+		if r.idx.Coverage().HasGap(indexer.GapAuxIndexMissing) {
+			t.Fatalf("%s: existing symbol index reported as missing", name)
 		}
 		runtimes[canonicalPath(root)] = r
 		byName[name] = r
@@ -141,17 +142,22 @@ func TestWorkspaceWatcherHoldsSymbolIndexesOnlyWhileInUse(t *testing.T) {
 	}
 }
 
-// A project whose index cannot be read on first use is queued for a full
-// walk that rebuilds it.
-func TestWorkspaceUnreadableSymbolIndexRequestsRebuild(t *testing.T) {
+// A project whose symbol index cannot be read on first use is not walked to
+// rebuild it. The gap is recorded; an explicit rescan repairs the index.
+func TestWorkspaceUnreadableSymbolIndexIsRecordedNotRebuilt(t *testing.T) {
 	root := t.TempDir()
 	if err := os.WriteFile(filepath.Join(root, "main.go"), []byte("package main\nfunc A() {}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Dir(config.GetSymbolIndexPath(root)), 0o755); err != nil {
+	ws := &config.Workspace{Name: "test"}
+	project := config.ProjectEntry{Name: "p", Path: root}
+	counted := &reconcileCountingStore{VectorStore: store.NewGOBStore(filepath.Join(t.TempDir(), "shared.gob"))}
+	prebuildWorkspaceProject(t, ws, project, counted)
+	if err := os.WriteFile(config.GetSymbolIndexPath(root), []byte("not a gob"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(config.GetSymbolIndexPath(root), []byte("not a gob"), 0o644); err != nil {
+	// The append log would repair the index on load; this is a real loss.
+	if err := os.Remove(config.GetSymbolIndexPath(root) + ".log"); err != nil && !os.IsNotExist(err) {
 		t.Fatal(err)
 	}
 	backend, err := watcher.NewBackend()
@@ -161,32 +167,44 @@ func TestWorkspaceUnreadableSymbolIndexRequestsRebuild(t *testing.T) {
 	defer backend.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	shared := store.NewGOBStore(filepath.Join(t.TempDir(), "shared.gob"))
-	r, w, err := initializeWorkspaceRuntime(ctx, &config.Workspace{Name: "test"}, config.ProjectEntry{Name: "p", Path: root}, &noOpEmbedder{}, shared, backend, true)
+	r, w, err := initializeWorkspaceRuntime(ctx, ws, project, &noOpEmbedder{}, counted, backend, true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer w.Close()
-	rebuilds := make(chan *workspaceProjectRuntime, 1)
-	r.symbolStore.SetLoadFailureHook(func(error) { rebuilds <- r })
-	fence := newWatchMutationFence()
-	writer := startWorkspaceProjectWriter(ctx, fence, r)
-	defer func() { cancel(); <-writer.done }()
-	<-writer.started
-
+	failed := make(chan error, 1)
+	r.symbolStore.SetLoadFailureHook(func(loadErr error) {
+		failed <- r.idx.AddCoverageGap(indexer.GapSymbolIndexUnreadable, loadErr.Error())
+	})
+	counted.lists = 0
 	if r.symbolStore.IsFileIndexed("main.go") {
 		t.Fatal("unreadable index reported a file")
 	}
-	requested := awaitWatchTestValue(t, rebuilds, "rebuild request")
-	rebuildSymbolIndex(ctx, requested, func(ctx context.Context, r *workspaceProjectRuntime, _ indexer.StartupPlan) error {
-		return reconcileWorkspaceProject(ctx, r)
-	})
-	syms, err := r.symbolStore.LookupSymbol(ctx, "A")
-	if err != nil || len(syms) != 1 {
-		t.Fatalf("full walk did not rebuild the symbol index: %v, %v", syms, err)
+	if err := awaitWatchTestValue(t, failed, "load failure recorded"); err != nil {
+		t.Fatal(err)
 	}
+	c := r.idx.Coverage()
+	if !c.HasGap(indexer.GapSymbolIndexUnreadable) || c.State != indexer.CoverageStale {
+		t.Fatalf("unreadable symbol index not disclosed: %+v", c)
+	}
+	if counted.lists != 0 {
+		t.Fatalf("unreadable symbol index listed the store %d time(s): a walk ran", counted.lists)
+	}
+
+	// The explicit rescan is what repairs it.
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.symbolStore.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	prebuildWorkspaceProject(t, ws, project, counted)
 	fresh := trace.NewGOBSymbolStore(config.GetSymbolIndexPath(root))
-	if err := fresh.Load(ctx); err != nil || !fresh.IsFileIndexed("main.go") {
-		t.Fatalf("rebuilt index on disk: load err=%v indexed=%v", err, fresh.IsFileIndexed("main.go"))
+	if err := fresh.Load(context.Background()); err != nil || !fresh.IsFileIndexed("main.go") {
+		t.Fatalf("rescanned index on disk: load err=%v indexed=%v", err, fresh.IsFileIndexed("main.go"))
+	}
+	if c, err := indexer.ReadCoverage(root); err != nil || c.HasGap(indexer.GapSymbolIndexUnreadable) {
+		t.Fatalf("explicit rescan left the gap: %+v %v", c, err)
 	}
 }

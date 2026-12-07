@@ -1,229 +1,202 @@
 package indexer
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"log"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 )
 
-// StartupPlanKind says how much of a project a watcher start must look at.
+// StartupPlanKind says what a watcher start does for one project. No kind
+// lets a start decide on its own to scan: a build happens only when the
+// caller was explicitly asked for one.
 type StartupPlanKind int
 
 const (
-	// StartupSkip: saved state proves nothing changed; no file is touched.
-	StartupSkip StartupPlanKind = iota
-	// StartupPaths: only the listed paths can differ from the saved state.
+	// StartupNone: nothing saved names work. No file is touched.
+	StartupNone StartupPlanKind = iota
+	// StartupPaths: recheck only the journaled paths.
 	StartupPaths
-	// StartupFull: saved state cannot bound the change; walk the project.
-	StartupFull
+	// StartupBuild: the explicit build the caller requested.
+	StartupBuild
 )
 
-// StartupPlan is the per-project startup decision, made from the scan
-// snapshot, its git receipt and journal, git's own HEAD/status, and the
-// shared store listing. Reason explains a full walk in the log.
+// StartupPlan is the per-project startup decision. It is made from saved
+// state alone: the coverage record and the pending journal. It runs no git
+// command, lists no folder and reads nothing from the store.
 type StartupPlan struct {
 	Kind   StartupPlanKind
 	Paths  []string
-	HEAD   string
 	Reason string
 }
 
-// maxStartupPaths bounds a path-only reconcile; beyond it a walk is cheaper
-// than one apply round-trip per path.
-const maxStartupPaths = 20000
+// PlanStartup decides what a watcher start does. rebuild is true only when
+// the user explicitly asked to build or rescan this project. Without it an
+// unbuilt project stays unbuilt and a built one replays its journal.
+func (idx *Indexer) PlanStartup(rebuild bool) StartupPlan {
+	if rebuild {
+		return StartupPlan{Kind: StartupBuild, Reason: "explicit rescan"}
+	}
+	if !idx.Coverage().Built {
+		return StartupPlan{Kind: StartupNone, Reason: "not built"}
+	}
+	if paths := idx.PendingPaths(); len(paths) > 0 {
+		return StartupPlan{Kind: StartupPaths, Paths: paths, Reason: "saved changes"}
+	}
+	return StartupPlan{Kind: StartupNone}
+}
 
-// PlanStartupReconcile decides what a watcher start must check. Candidates
-// are the receipt's journal (paths dirty at the last scan plus paths changed
-// live since), the paths git reports dirty now, and files changed between
-// the receipt's HEAD and the current HEAD. Every other file is byte-for-byte
-// what git had at the receipt, which the snapshot already describes.
-// list supplies the project's documents (relative paths) from the store.
-func (idx *Indexer) PlanStartupReconcile(ctx context.Context, list func(context.Context) ([]string, error)) StartupPlan {
-	full := func(format string, args ...any) StartupPlan {
-		return StartupPlan{Kind: StartupFull, Reason: fmt.Sprintf(format, args...)}
+// ApplyRuleFileChange handles a live event on one .gitignore or .grepaiignore:
+// it re-reads that file, drops every indexed file the new rules exclude
+// (decided from the saved snapshot, no file is read), and records that files
+// the new rules include cannot be found without an explicit rescan. remove
+// deletes one path from every index the caller keeps.
+func (idx *Indexer) ApplyRuleFileChange(rel string, remove func(path string) error) (int, error) {
+	changed, err := idx.scanner.ignore.ReloadRuleFile(rel)
+	if err != nil {
+		return 0, fmt.Errorf("reload %s: %w", filepath.ToSlash(rel), err)
 	}
-	// Git does not report edits to files re-included from ignored trees.
-	if idx.scanner.ignore.HasGrepaiNegations() {
-		return full(".grepaiignore re-includes gitignored paths")
+	if !changed {
+		return 0, nil
 	}
-	s := idx.snapshot
-	s.mu.Lock()
-	previous := s.gitState
-	journal := s.dirtyList()
-	s.mu.Unlock()
-	if previous.HEAD == "" && !previous.NonGit {
-		return full("no completed scan receipt")
+	removed, err := idx.PruneExcluded(remove)
+	if err != nil {
+		return removed, err
 	}
-	if previous.Scope != idx.reconciliationScope() {
-		return full("scan rules changed")
+	return removed, idx.AddCoverageGap(GapIgnoreRulesChanged, fmt.Sprintf("%s changed; files it newly includes are not indexed until an explicit rescan", filepath.ToSlash(rel)))
+}
+
+// PruneExcluded removes every indexed file the current rules and path policy
+// exclude. It decides from the saved snapshot's paths: no file is read.
+func (idx *Indexer) PruneExcluded(remove func(path string) error) (int, error) {
+	idx.snapshot.mu.Lock()
+	paths := make([]string, 0, len(idx.snapshot.entries))
+	for p := range idx.snapshot.entries {
+		paths = append(paths, p)
 	}
-	current, dirty, err := readGitScanState(ctx, idx.root)
-	switch {
-	case errors.Is(err, errNotGitRepo):
-		if !previous.NonGit {
-			return full("project is no longer a git work tree")
-		}
-		// Not a git work tree: the saved snapshot is the only record. Live
-		// events keep it current while a watcher runs.
-		if reason := idx.membershipGap(ctx, list); reason != "" {
-			return full("%s", reason)
-		}
-		return StartupPlan{Kind: StartupSkip}
-	case err != nil:
-		return full("git probe failed: %v", err)
-	case previous.NonGit:
-		return full("project became a git work tree")
-	}
-	candidates := map[string]struct{}{}
-	for _, p := range journal {
-		candidates[p] = struct{}{}
-	}
-	for _, p := range dirty {
-		candidates[p] = struct{}{}
-	}
-	if current.HEAD != previous.HEAD {
-		changed, err := gitChangedPaths(ctx, idx.root, previous.HEAD, current.HEAD)
-		if err != nil {
-			return full("cannot diff %s..%s: %v", short(previous.HEAD), short(current.HEAD), err)
-		}
-		for _, p := range changed {
-			candidates[p] = struct{}{}
-		}
-	}
-	if len(candidates) > maxStartupPaths {
-		return full("%d changed paths", len(candidates))
-	}
-	paths := make([]string, 0, len(candidates))
-	for p := range candidates {
-		paths = append(paths, filepath.FromSlash(strings.TrimSuffix(p, "/")))
-	}
+	idx.snapshot.mu.Unlock()
 	sort.Strings(paths)
+	removed := 0
 	for _, p := range paths {
-		// A nested repository or submodule shows as one folder entry.
-		if info, err := os.Lstat(filepath.Join(idx.root, p)); err == nil && info.IsDir() {
-			return full("nested repository %s changed", filepath.ToSlash(p))
-		}
-		if isRuleFile(p) && idx.ruleFileChanged(p) {
-			changed, err := idx.scanner.ignore.RefreshRuleFiles()
-			if err != nil {
-				return full("reload ignore rules: %v", err)
-			}
-			if changed {
-				return full("ignore rules changed (%s)", filepath.ToSlash(p))
-			}
-		}
-	}
-	// Drop candidates whose saved state already matches: an unindexable path
-	// the snapshot does not hold, or a file whose stat equals its entry.
-	// What remains is real work; an unchanged dirty tree becomes a skip.
-	pending := paths[:0]
-	for _, p := range paths {
-		keep, err := idx.scanner.ShouldIndexChecked(p)
+		allowed, err := idx.scanner.AllowsPath(p)
 		if err != nil {
-			return full("check %s: %v", filepath.ToSlash(p), err)
+			return removed, err
 		}
-		entry, indexed := s.get(p)
-		if !keep && !indexed {
+		if allowed {
 			continue
 		}
-		if keep && indexed && entry.Chunks > 0 {
-			if info, err := os.Stat(filepath.Join(idx.root, p)); err == nil && info.ModTime().UnixNano() == entry.ModTime && info.Size() == entry.Size {
-				continue
+		if err := remove(p); err != nil {
+			return removed, err
+		}
+		removed++
+	}
+	return removed, nil
+}
+
+// maxGapDetailPaths bounds how many kept paths one gap detail names.
+const maxGapDetailPaths = 10
+
+// DirRemoval is the outcome of ApplyDirRemoval.
+type DirRemoval struct {
+	// Removed: indexed paths proven gone and dropped from every index.
+	Removed int
+	// Kept: indexed paths left in place because they could not be proven
+	// gone. Each is named in the coverage gap.
+	Kept []string
+	// Failed: proven-gone paths whose removal failed. They stay journaled
+	// and are retried at the next start.
+	Failed int
+}
+
+// ApplyDirRemoval settles the indexed files under a watched directory that
+// was removed or moved out. The paths come from the saved snapshot: no
+// folder is listed. Each one is dropped only when Lstat proves it absent;
+// one that exists again or cannot be checked is kept and disclosed as a
+// GapRemovedDirUnverified gap. remove deletes one path from every index the
+// caller keeps; each removal is journaled first so a crash replays it.
+func (idx *Indexer) ApplyDirRemoval(dir string, remove func(path string) error) (DirRemoval, error) {
+	var result DirRemoval
+	var firstErr error
+	var uncertain []string
+	if _, err := os.Lstat(filepath.Join(idx.root, dir)); err == nil {
+		uncertain = append(uncertain, fmt.Sprintf("%s exists again; what is inside it now is not indexed until an explicit rescan", filepath.ToSlash(dir)))
+	} else if !errors.Is(err, os.ErrNotExist) {
+		uncertain = append(uncertain, fmt.Sprintf("%s could not be checked: %v", filepath.ToSlash(dir), err))
+	}
+	for _, rel := range idx.indexedPathsUnder(dir) {
+		_, err := os.Lstat(filepath.Join(idx.root, rel))
+		if err == nil {
+			result.Kept = append(result.Kept, rel)
+			uncertain = append(uncertain, filepath.ToSlash(rel)+" still exists")
+			continue
+		}
+		// Only "no such file" proves absence. ENOTDIR, permission and IO
+		// errors leave the entry in place.
+		if !errors.Is(err, os.ErrNotExist) {
+			result.Kept = append(result.Kept, rel)
+			uncertain = append(uncertain, fmt.Sprintf("%s could not be checked: %v", filepath.ToSlash(rel), err))
+			continue
+		}
+		if err := idx.JournalPending(rel); err != nil {
+			// Without the journal a crash mid-removal would leave the entry
+			// with nothing to replay it; keep it and disclose it instead.
+			result.Kept = append(result.Kept, rel)
+			uncertain = append(uncertain, fmt.Sprintf("%s could not be journaled: %v", filepath.ToSlash(rel), err))
+			continue
+		}
+		if err := remove(rel); err != nil {
+			result.Failed++
+			if firstErr == nil {
+				firstErr = fmt.Errorf("remove %s: %w", filepath.ToSlash(rel), err)
 			}
+			continue
 		}
-		pending = append(pending, p)
+		idx.ResolvePending(rel)
+		result.Removed++
 	}
-	paths = pending
-	if reason := idx.membershipGap(ctx, list); reason != "" {
-		return full("%s", reason)
-	}
-	if len(paths) == 0 {
-		return StartupPlan{Kind: StartupSkip, HEAD: current.HEAD}
-	}
-	return StartupPlan{Kind: StartupPaths, Paths: paths, HEAD: current.HEAD}
-}
-
-// ruleFileChanged compares one rule file git reported with the loaded copy.
-func (idx *Indexer) ruleFileChanged(rel string) bool {
-	if excluded, err := idx.scanner.ignore.ruleFileExcluded(rel); err != nil || excluded {
-		return err != nil
-	}
-	loaded, ok := idx.scanner.ignore.RuleFile(rel)
-	content, err := os.ReadFile(filepath.Join(idx.root, rel))
-	if err != nil {
-		return ok || !os.IsNotExist(err)
-	}
-	return !ok || !bytes.Equal(loaded, content)
-}
-
-// membershipGap checks the snapshot against the authoritative store: every
-// snapshot entry must have a document and vice versa. An emptied or rebuilt
-// store therefore always walks. A stale list can only force an extra walk.
-func (idx *Indexer) membershipGap(ctx context.Context, list func(context.Context) ([]string, error)) string {
-	if list == nil {
-		list = idx.store.ListDocuments
-	}
-	documents, err := list(ctx)
-	if err != nil {
-		return fmt.Sprintf("list documents: %v", err)
-	}
-	present := make(map[string]bool, len(documents))
-	for _, path := range documents {
-		if idx.scanner.ignore.policy != nil {
-			excluded, err := idx.scanner.ignore.policyExcluded(path)
-			if err != nil || excluded {
-				return "path policy excludes an indexed document"
-			}
+	if len(uncertain) > 0 {
+		listed := uncertain
+		if len(listed) > maxGapDetailPaths {
+			listed = append(listed[:maxGapDetailPaths:maxGapDetailPaths], fmt.Sprintf("and %d more", len(uncertain)-maxGapDetailPaths))
 		}
-		present[path] = true
-	}
-	s := idx.snapshot
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for path, entry := range s.entries {
-		if !present[path] || entry.Chunks == 0 {
-			return "store is missing snapshot documents"
+		detail := fmt.Sprintf("%s was removed or moved out while watching; kept index entries not proven gone: %s", filepath.ToSlash(dir), strings.Join(listed, "; "))
+		if err := idx.AddCoverageGap(GapRemovedDirUnverified, detail); err != nil && firstErr == nil {
+			firstErr = err
 		}
 	}
-	if len(s.entries) != len(present) {
-		return "store holds documents the snapshot does not"
-	}
-	return ""
+	return result, firstErr
 }
 
-// gitChangedPaths lists files that differ between two commits, relative to
-// root. It fails when either commit is gone (for example after a gc).
-func gitChangedPaths(ctx context.Context, root, from, to string) ([]string, error) {
-	ctx, cancel := context.WithTimeout(ctx, gitProbeTimeout())
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", "-C", root, "diff", "--name-only", "-z", "--no-renames", "--relative", from, to, "--")
-	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0")
-	cmd.WaitDelay = 100 * time.Millisecond
-	out, err := cmd.Output()
-	if err != nil {
-		return nil, err
+// indexedPathsUnder lists the snapshot's paths inside dir, sorted.
+func (idx *Indexer) indexedPathsUnder(dir string) []string {
+	if idx.snapshot == nil {
+		return nil
 	}
-	return splitNUL(out), nil
+	prefix := filepath.Clean(dir) + string(filepath.Separator)
+	idx.snapshot.mu.Lock()
+	var paths []string
+	for p := range idx.snapshot.entries {
+		if strings.HasPrefix(p, prefix) {
+			paths = append(paths, p)
+		}
+	}
+	idx.snapshot.mu.Unlock()
+	sort.Strings(paths)
+	return paths
 }
 
-func short(head string) string {
-	if len(head) > 7 {
-		return head[:7]
-	}
-	return head
-}
+// IsRuleFile reports whether a path is a .gitignore or .grepaiignore.
+func IsRuleFile(rel string) bool { return isRuleFile(rel) }
 
-// ReconcilePaths is the path-only startup reconcile: each listed path is
-// indexed, kept or removed exactly as a full walk would decide for it, and no
-// other file is read. apply and onFile follow ReconcileWithDocuments.
+// ReconcilePaths rechecks the listed paths: each is indexed, kept or removed
+// exactly as a full walk would decide for it, and no other file is read.
+// A path whose update succeeded is resolved in the pending journal; one that
+// failed stays journaled. apply and onFile follow ReconcileWithDocuments.
 func (idx *Indexer) ReconcilePaths(ctx context.Context, paths []string, apply func(func() error) error, onFile func(string, *FileMeta, bool) error) (*IndexStats, error) {
 	start := time.Now()
 	stats := &IndexStats{}
@@ -233,6 +206,7 @@ func (idx *Indexer) ReconcilePaths(ctx context.Context, paths []string, apply fu
 			return nil, err
 		}
 		rel := rel
+		failedBefore := stats.FilesFailed
 		err := apply(func() error {
 			keep, err := idx.scanner.ShouldIndexChecked(rel)
 			if err != nil {
@@ -260,6 +234,9 @@ func (idx *Indexer) ReconcilePaths(ctx context.Context, paths []string, apply fu
 		})
 		if err != nil {
 			return nil, err
+		}
+		if stats.FilesFailed == failedBefore {
+			idx.ResolvePending(rel)
 		}
 	}
 	stats.Duration = time.Since(start)
@@ -302,13 +279,6 @@ func (idx *Indexer) reconcileFile(ctx context.Context, meta FileMeta, stats *Ind
 		return onFile(meta.Path, &meta, decision.file != nil)
 	}
 	return nil
-}
-
-// CanSkipReconciliation reports whether a start may skip this project
-// entirely, using the store's own document listing.
-func (idx *Indexer) CanSkipReconciliation(ctx context.Context) (string, bool) {
-	plan := idx.PlanStartupReconcile(ctx, nil)
-	return plan.HEAD, plan.Kind == StartupSkip
 }
 
 // IndexedFileCount is the number of files the scan snapshot holds.

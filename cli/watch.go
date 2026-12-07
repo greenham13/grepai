@@ -68,9 +68,9 @@ var watchCmd = &cobra.Command{
 	Long: `Start a background process that monitors file changes and maintains the index.
 
 The watcher will:
-- Perform an initial scan comparing disk state with existing index
-- Skip unchanged files by comparing modification times (ModTime) for faster subsequent launches
-- Index modified and new files
+- Load saved state without scanning on startup
+- Replay saved changes and index files named by live events
+- Build or rescan only with --rescan or --rescan-project
 - Monitor filesystem events (create, modify, delete, rename)
 - Apply debouncing (500ms) to batch rapid changes
 - Handle atomic updates to avoid duplicate vectors
@@ -90,7 +90,14 @@ Log management:
   Logs are not rotated automatically. To prevent disk usage growth, periodically
   truncate or archive the log file:
     echo "" > ~/Library/Logs/grepai/grepai-watch.log  (macOS example)
-  Or set up logrotate (Linux) / Newsyslog (macOS) for automatic rotation.`,
+  Or set up logrotate (Linux) / Newsyslog (macOS) for automatic rotation.
+
+Building the index:
+  A watcher start never scans a project on its own. It loads the saved index,
+  replays the changes its journal names and watches the saved directories.
+  Use --rescan to build or rescan (with --workspace, --rescan-project NAME
+  limits it to named projects). What the index does not cover is recorded in
+  .grepai/coverage.json and shown by 'grepai status'.`,
 	RunE: runWatch,
 }
 
@@ -101,6 +108,8 @@ func init() {
 	watchCmd.Flags().BoolVar(&watchStop, "stop", false, "Stop the background watcher")
 	watchCmd.Flags().StringVar(&watchWorkspace, "workspace", "", "Workspace name for multi-project mode")
 	watchCmd.Flags().BoolVar(&watchNoUI, "no-ui", false, "Disable interactive UI in foreground mode")
+	watchCmd.Flags().BoolVar(&watchRescan, "rescan", false, "Build or rescan the index now (the only way a watcher walks a project)")
+	watchCmd.Flags().StringArrayVar(&watchRescanProjects, "rescan-project", nil, "With --workspace: build or rescan only this project (repeatable)")
 }
 
 func runWatch(cmd *cobra.Command, args []string) error {
@@ -374,6 +383,7 @@ func startBackgroundWatch(logDir, worktreeID string) error {
 	if watchLogDir != "" {
 		args = append(args, "--log-dir", watchLogDir)
 	}
+	args = append(args, rescanArgs()...)
 
 	// Spawn background process
 	var childPID int
@@ -1022,9 +1032,8 @@ type watchSessionLifecycleObserver func(projectRoot, state, note string)
 type watchSessionEventObserver func(projectRoot string, event watcher.FileEvent)
 
 const (
-	worktreeReconcileInterval = 3 * time.Second
-	sessionShutdownTimeout    = 2 * time.Second
-	maxSessionRetryBackoff    = 30 * time.Second
+	sessionShutdownTimeout = 2 * time.Second
+	maxSessionRetryBackoff = 30 * time.Second
 )
 
 func watchProject(ctx context.Context, projectRoot string, emb embedder.Embedder, isBackgroundChild bool, onReady func()) error {
@@ -1107,8 +1116,59 @@ func watchProjectWithEventObserverAndFence(ctx context.Context, projectRoot stri
 		return context.Cause(startupCtx)
 	}
 
+	// waitUnwatched keeps the session alive without a file watcher: the
+	// project is not built, or live watching cannot start from saved state.
+	// It reports ready (there is nothing more a start may do) and returns
+	// when the session is stopped. Nothing is scanned to get out of it.
+	waitUnwatched := func(reason string) error {
+		if !isBackgroundChild {
+			fmt.Printf("%s\n", reason)
+		}
+		log.Print(reason)
+		finishStartup()
+		if err := mutationFence.ready(func() error {
+			if onReady != nil {
+				onReady()
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		<-ctx.Done()
+		return nil
+	}
+	// An explicit rescan (--rescan) is the only start that discovers rule
+	// files, walks the tree and registers directories by listing them.
+	rebuild := watchRescan
+
 	// Initialize ignore matcher
-	ignoreMatcher, err := indexer.NewIgnoreMatcher(projectRoot, cfg.Ignore, cfg.ExternalGitignore)
+	var ignoreMatcher *indexer.IgnoreMatcher
+	if rebuild {
+		if err := os.MkdirAll(config.GetConfigDir(projectRoot), 0755); err != nil {
+			return fmt.Errorf("failed to create config folder for %s: %w", projectRoot, err)
+		}
+		ignoreMatcher, err = indexer.NewIgnoreMatcher(projectRoot, cfg.Ignore, cfg.ExternalGitignore)
+		if err == nil {
+			err = ignoreMatcher.SaveRuleFiles()
+		}
+	} else {
+		ignoreMatcher, err = indexer.NewSavedIgnoreMatcher(projectRoot, cfg.Ignore, cfg.ExternalGitignore)
+		if errors.Is(err, indexer.ErrIgnoreRulesNotSaved) {
+			coverage, readErr := indexer.ReadCoverage(projectRoot)
+			if readErr != nil {
+				return fmt.Errorf("read coverage for %s: %w", projectRoot, readErr)
+			}
+			if coverage.Built {
+				coverage, gapErr := indexer.RecordCoverageGap(projectRoot, indexer.GapIgnoreManifestMissing, "saved ignore rules are missing; live indexing is off")
+				if gapErr != nil {
+					return gapErr
+				}
+				log.Printf("[%s] coverage: %s", projectRoot, coverage.Summary())
+				return waitUnwatched(fmt.Sprintf("Live indexing is off for %s: saved ignore rules are missing. Run 'grepai watch --rescan'.", projectRoot))
+			}
+			return waitUnwatched(fmt.Sprintf("Index not built for %s: run 'grepai watch --rescan'", projectRoot))
+		}
+	}
 	if err != nil {
 		abortStores = isFatalWatcherError(err)
 		return fmt.Errorf("failed to initialize ignore matcher: %w", err)
@@ -1138,6 +1198,17 @@ func watchProjectWithEventObserverAndFence(ctx context.Context, projectRoot stri
 	}
 
 	extractor := trace.NewRegexExtractor()
+	// An unchanged source tree must not hide changed chunking/trace rules.
+	scopeCfg := *cfg
+	scopeCfg.Watch.LastIndexTime = time.Time{}
+	if scope, err := json.Marshal([]any{"project-scope-v1", scopeCfg, extractor.Version()}); err != nil {
+		return fmt.Errorf("scan rules: %w", err)
+	} else {
+		idx.SetReconciliationScope(fmt.Sprintf("%x", sha256.Sum256(scope)))
+	}
+	if !rebuild && !idx.Coverage().Built {
+		return waitUnwatched(fmt.Sprintf("Index not built for %s: run 'grepai watch --rescan'", projectRoot))
+	}
 
 	// Initialize RPG if enabled.
 	var rpgEncoder *rpg.RPGEncoder
@@ -1185,39 +1256,104 @@ func watchProjectWithEventObserverAndFence(ctx context.Context, projectRoot stri
 	if len(tracedLanguages) == 0 {
 		tracedLanguages = config.DefaultConfig().Trace.EnabledLanguages
 	}
-	// In multi-worktree mode callers pass isBackgroundChild=true for non-interactive output.
-	// Run initial scan and build symbol index.
-	// In multi-worktree mode callers pass isBackgroundChild=true for non-interactive output.
-	stats, err := runInitialScan(startupCtx, idx, scanner, extractor, symbolStore, tracedLanguages, cfg.Watch.LastIndexTime, isBackgroundChild, onScan, onEmbed, processorRegistry)
-	if err != nil {
-		abortStores = isFatalWatcherError(err)
+	if rebuild {
+		// The explicit build: walk, index, symbols, RPG, then the record.
+		// In multi-worktree mode callers pass isBackgroundChild=true for non-interactive output.
+		stats, err := runInitialScan(startupCtx, idx, scanner, extractor, symbolStore, tracedLanguages, cfg.Watch.LastIndexTime, isBackgroundChild, onScan, onEmbed, processorRegistry)
+		if err != nil {
+			abortStores = isFatalWatcherError(err)
+			if cause := context.Cause(startupCtx); isFatalWatcherError(cause) {
+				return cause
+			}
+			return err
+		}
 		if cause := context.Cause(startupCtx); isFatalWatcherError(cause) {
 			return cause
 		}
-		return err
-	}
-	if cause := context.Cause(startupCtx); isFatalWatcherError(cause) {
-		return cause
-	}
 
-	if stats.FilesIndexed > 0 || stats.ChunksCreated > 0 {
-		cfg.Watch.LastIndexTime = time.Now()
-		if err := cfg.Save(projectRoot); err != nil {
-			log.Printf("Warning: failed to save config: %v", err)
+		if stats.FilesIndexed > 0 || stats.ChunksCreated > 0 {
+			cfg.Watch.LastIndexTime = time.Now()
+			if err := cfg.Save(projectRoot); err != nil {
+				log.Printf("Warning: failed to save config: %v", err)
+			}
+		}
+
+		if rpgEncoder != nil {
+			if err := rpgEncoder.BuildFull(startupCtx, symbolStore, st, onRPG); err != nil {
+				log.Printf("Warning: failed to build RPG graph for %s: %v", projectRoot, err)
+			} else {
+				rpgStats := rpgEncoder.Stats()
+				log.Printf("RPG graph built for %s: %d nodes, %d edges", projectRoot, rpgStats.TotalNodes, rpgStats.TotalEdges)
+			}
+		}
+		if cause := context.Cause(startupCtx); isFatalWatcherError(cause) {
+			return cause
+		}
+		// The record is written only once the walk finished; an interrupted
+		// build leaves the project unbuilt.
+		if err := idx.WriteScanSnapshot(startupCtx); err != nil {
+			return err
+		}
+		if err := idx.MarkBuilt(stats.FilesFailed); err != nil {
+			return err
+		}
+	} else {
+		// No scan. State what this start cannot know, then replay only the
+		// changes the journal names.
+		scopeKnown := idx.Coverage().HasGap(indexer.GapScopeChanged)
+		if err := idx.RecordRestart(); err != nil {
+			return err
+		}
+		if ignoreMatcher.SavedRulesStale() {
+			if err := idx.AddCoverageGap(indexer.GapIgnoreRulesChanged, "ignore settings changed since the rule files were saved"); err != nil {
+				return err
+			}
+		}
+		if !scopeKnown && idx.Coverage().HasGap(indexer.GapScopeChanged) {
+			removed, err := idx.PruneExcluded(func(path string) error {
+				if err := idx.RemoveFile(startupCtx, path); err != nil {
+					return err
+				}
+				if isTracedLanguage(strings.ToLower(filepath.Ext(path)), tracedLanguages) {
+					return symbolStore.DeleteFile(startupCtx, path)
+				}
+				return nil
+			})
+			if err != nil {
+				abortStores = isFatalWatcherError(err)
+				return fmt.Errorf("remove excluded files of %s: %w", projectRoot, err)
+			}
+			if removed > 0 {
+				log.Printf("Removed %d indexed file(s) the current rules exclude", removed)
+			}
+		}
+		pending := idx.PendingPaths()
+		var lastConfigWrite time.Time
+		for _, rel := range pending {
+			if err := startupCtx.Err(); err != nil {
+				return context.Cause(startupCtx)
+			}
+			event := watcher.FileEvent{Type: watcher.EventModify, Path: rel}
+			if _, statErr := os.Stat(filepath.Join(projectRoot, rel)); errors.Is(statErr, os.ErrNotExist) {
+				event.Type = watcher.EventDelete
+			}
+			if err := handleFileEvent(startupCtx, idx, scanner, extractor, symbolStore, rpgEncoder, st, tracedLanguages, projectRoot, cfg, &lastConfigWrite, nil, event, nil, nil, processorRegistry); err != nil {
+				abortStores = isFatalWatcherError(err)
+				return err
+			}
+		}
+		if len(pending) > 0 {
+			log.Printf("Replayed %d saved change(s); %d still pending", len(pending), len(idx.PendingPaths()))
+			if err := symbolStore.Persist(startupCtx); err != nil {
+				log.Printf("Warning: failed to persist symbol index: %v", err)
+			}
+			if err := idx.PersistScanSnapshot(startupCtx, true); err != nil {
+				log.Printf("Warning: %v", err)
+			}
 		}
 	}
-
-	if rpgEncoder != nil {
-		if err := rpgEncoder.BuildFull(startupCtx, symbolStore, st, onRPG); err != nil {
-			log.Printf("Warning: failed to build RPG graph for %s: %v", projectRoot, err)
-		} else {
-			rpgStats := rpgEncoder.Stats()
-			log.Printf("RPG graph built for %s: %d nodes, %d edges", projectRoot, rpgStats.TotalNodes, rpgStats.TotalEdges)
-		}
-	}
-	if cause := context.Cause(startupCtx); isFatalWatcherError(cause) {
-		return cause
-	}
+	// Pumpkin reads this line, and the change lines the watch loop prints.
+	log.Printf("[%s] coverage: %s", projectRoot, idx.Coverage().Summary())
 
 	emitInitialStatsSnapshot(startupCtx, st, symbolStore, projectRoot, onStats)
 
@@ -1242,7 +1378,19 @@ func watchProjectWithEventObserverAndFence(ctx context.Context, projectRoot stri
 	if err := startupCtx.Err(); err != nil {
 		return context.Cause(startupCtx)
 	}
+	// Without live watching the index changes only through an explicit
+	// rescan. That is recorded and the session stays up; it is not retried
+	// by scanning.
+	unwatched := func(cause error) error {
+		if err := idx.AddCoverageGap(indexer.GapNoLiveWatch, cause.Error()); err != nil {
+			return err
+		}
+		return waitUnwatched(fmt.Sprintf("Live file watching is off for %s: %v. Run 'grepai watch --rescan' to rebuild.", projectRoot, cause))
+	}
 	w, err := watcher.NewWatcher(projectRoot, ignoreMatcher, cfg.Watch.DebounceMs)
+	if errors.Is(err, watcher.ErrLiveWatchUnsupported) {
+		return unwatched(err)
+	}
 	if err != nil {
 		abortStores = isFatalWatcherError(err)
 		return fmt.Errorf("failed to initialize watcher for %s: %w", projectRoot, err)
@@ -1254,10 +1402,23 @@ func watchProjectWithEventObserverAndFence(ctx context.Context, projectRoot stri
 		}
 	}()
 
-	if err := w.Start(ctx); err != nil {
+	if rebuild {
+		err = w.StartWithWalk(ctx)
+	} else {
+		err = w.Start(ctx)
+	}
+	if errors.Is(err, watcher.ErrWatchDirsNotSaved) {
+		return unwatched(err)
+	}
+	if err != nil {
 		abortStores = isFatalWatcherError(err)
 		abortWatcherClose = abortStores
 		return fmt.Errorf("failed to start watcher for %s: %w", projectRoot, err)
+	}
+	if missing := w.UnregisteredDirs(); missing > 0 {
+		if err := idx.AddCoverageGap(indexer.GapWatchDirsIncomplete, fmt.Sprintf("%d saved director(ies) could not be watched", missing)); err != nil {
+			return err
+		}
 	}
 	if !mutationFence.addWatcher(w) {
 		abortStores = true
@@ -1358,6 +1519,10 @@ func runProjectWatchLoopWithFence(ctx context.Context, st store.VectorStore, sym
 	}()
 
 	var lastConfigWrite time.Time
+	var coverageState indexer.CoverageState
+	if idx != nil {
+		coverageState = idx.Coverage().State
+	}
 	var rpgManager *rpgRealtimeManager
 	rpgWorker := completedWatchMutationWorker()
 	if rpgEncoder != nil && rpgStore != nil {
@@ -1424,6 +1589,13 @@ func runProjectWatchLoopWithFence(ctx context.Context, st store.VectorStore, sym
 				mutationFence.failWithCause(eventErr, w.Abort, onFatal)
 				return eventErr
 			}
+			if idx == nil {
+				continue
+			}
+			if c := idx.Coverage(); c.State != coverageState {
+				log.Printf("[%s] coverage: %s", projectRoot, c.Summary())
+				coverageState = c.State
+			}
 
 		case err := <-fatalChan:
 			return err
@@ -1472,23 +1644,27 @@ type watchInitialReadySelector func(mainRoot, projectRoot string) bool
 type dynamicWatchSupervisorConfig struct {
 	isBackgroundChild     bool
 	initialLinkedWorktree []string
-	discoverWorktrees     func(projectRoot string) []string
-	sessionRunner         watchSupervisorSessionRunner
-	startupWiring         watchProjectStartupWiring
-	lifecycleObserver     watchSessionLifecycleObserver
-	eventObserver         watchSessionEventObserver
-	scanObserver          func(current, total int, file string)
-	embedObserver         func(info indexer.BatchProgressInfo)
-	rpgObserver           func(step string, current, total int)
-	activityObserver      watchActivityObserver
-	statsObserver         watchStatsObserver
-	scopeObserver         func(totalProjects int)
-	initialReadyObserver  func(totalProjects int) error
-	initialReadySelector  watchInitialReadySelector
-	fatalObserver         func()
-	mutationFence         *watchMutationFence
-	reconcileInterval     time.Duration
-	retryBackoff          func(attempt int) time.Duration
+	// knownWorktrees is what a start watches (the saved registry);
+	// discoverWorktrees is the real discovery, run when worktreeChanges
+	// reports that git added or removed a worktree.
+	knownWorktrees       func(projectRoot string) []string
+	discoverWorktrees    func(projectRoot string) []string
+	worktreeChanges      func(ctx context.Context, mainRoot string) <-chan struct{}
+	sessionRunner        watchSupervisorSessionRunner
+	startupWiring        watchProjectStartupWiring
+	lifecycleObserver    watchSessionLifecycleObserver
+	eventObserver        watchSessionEventObserver
+	scanObserver         func(current, total int, file string)
+	embedObserver        func(info indexer.BatchProgressInfo)
+	rpgObserver          func(step string, current, total int)
+	activityObserver     watchActivityObserver
+	statsObserver        watchStatsObserver
+	scopeObserver        func(totalProjects int)
+	initialReadyObserver func(totalProjects int) error
+	initialReadySelector watchInitialReadySelector
+	fatalObserver        func()
+	mutationFence        *watchMutationFence
+	retryBackoff         func(attempt int) time.Duration
 }
 
 type dynamicWatchSupervisorOption func(*dynamicWatchSupervisorConfig)
@@ -1509,9 +1685,18 @@ func withWatchSupervisorInitialLinkedWorktrees(linked []string) dynamicWatchSupe
 	}
 }
 
+// withWatchSupervisorDiscoverWorktrees replaces both the saved registry a
+// start reads and the discovery a worktree change runs.
 func withWatchSupervisorDiscoverWorktrees(discover func(projectRoot string) []string) dynamicWatchSupervisorOption {
 	return func(cfg *dynamicWatchSupervisorConfig) {
+		cfg.knownWorktrees = discover
 		cfg.discoverWorktrees = discover
+	}
+}
+
+func withWatchSupervisorWorktreeChanges(changes func(ctx context.Context, mainRoot string) <-chan struct{}) dynamicWatchSupervisorOption {
+	return func(cfg *dynamicWatchSupervisorConfig) {
+		cfg.worktreeChanges = changes
 	}
 }
 
@@ -1581,14 +1766,6 @@ func withWatchSupervisorMutationFence(fence *watchMutationFence) dynamicWatchSup
 	}
 }
 
-func withWatchSupervisorReconcileInterval(interval time.Duration) dynamicWatchSupervisorOption {
-	return func(cfg *dynamicWatchSupervisorConfig) {
-		if interval > 0 {
-			cfg.reconcileInterval = interval
-		}
-	}
-}
-
 func withWatchSupervisorActivityObserver(observer watchActivityObserver) dynamicWatchSupervisorOption {
 	return func(cfg *dynamicWatchSupervisorConfig) {
 		cfg.activityObserver = observer
@@ -1609,9 +1786,10 @@ func withWatchSupervisorRetryBackoff(backoff func(attempt int) time.Duration) dy
 
 func newDynamicWatchSupervisorConfig() dynamicWatchSupervisorConfig {
 	return dynamicWatchSupervisorConfig{
-		discoverWorktrees: discoverWorktreesForWatch,
+		knownWorktrees:    knownWorktreesForWatch,
+		discoverWorktrees: refreshWorktreeRegistry,
+		worktreeChanges:   gitWorktreeChanges,
 		mutationFence:     newWatchMutationFence(),
-		reconcileInterval: worktreeReconcileInterval,
 		retryBackoff:      computeWatchSessionRetryBackoff,
 	}
 }
@@ -1659,8 +1837,14 @@ func runDynamicWatchSupervisor(ctx context.Context, mainRoot string, emb embedde
 	for _, opt := range opts {
 		opt(&cfg)
 	}
+	if cfg.knownWorktrees == nil {
+		cfg.knownWorktrees = knownWorktreesForWatch
+	}
 	if cfg.discoverWorktrees == nil {
-		cfg.discoverWorktrees = discoverWorktreesForWatch
+		cfg.discoverWorktrees = refreshWorktreeRegistry
+	}
+	if cfg.worktreeChanges == nil {
+		cfg.worktreeChanges = gitWorktreeChanges
 	}
 	if cfg.mutationFence == nil {
 		cfg.mutationFence = newWatchMutationFence()
@@ -1703,16 +1887,13 @@ func runDynamicWatchSupervisor(ctx context.Context, mainRoot string, emb embedde
 			})
 		}
 	}
-	if cfg.reconcileInterval <= 0 {
-		cfg.reconcileInterval = worktreeReconcileInterval
-	}
 	if cfg.retryBackoff == nil {
 		cfg.retryBackoff = computeWatchSessionRetryBackoff
 	}
 
 	initialLinked := cfg.initialLinkedWorktree
 	if initialLinked == nil {
-		initialLinked = cfg.discoverWorktrees(mainRoot)
+		initialLinked = cfg.knownWorktrees(mainRoot)
 	}
 
 	desired := buildWatchDesiredProjects(mainRoot, initialLinked)
@@ -1968,15 +2149,15 @@ func runDynamicWatchSupervisor(ctx context.Context, mainRoot string, emb embedde
 		startSession(root, true)
 	}
 
-	reconcileTicker := time.NewTicker(cfg.reconcileInterval)
-	defer reconcileTicker.Stop()
+	// Event-driven: git's worktree folder changed. Nothing polls.
+	worktreeChanges := cfg.worktreeChanges(supervisorCtx, mainRoot)
 
 	for {
 		select {
 		case <-supervisorCtx.Done():
 			shutdownSessions("context canceled")
 			return nil
-		case <-reconcileTicker.C:
+		case <-worktreeChanges:
 			nextDesired := buildWatchDesiredProjects(mainRoot, cfg.discoverWorktrees(mainRoot))
 			if err := applyDesired(nextDesired); err != nil {
 				mutationFence.failWithCause(err, nil, cfg.fatalObserver)
@@ -2199,7 +2380,7 @@ func runWatchForeground() error {
 	defer emb.Close()
 
 	// Discover linked worktrees (only from main worktree) for initial ready semantics.
-	linkedWorktrees := discoverWorktreesForWatch(projectRoot)
+	linkedWorktrees := knownWorktreesForWatch(projectRoot)
 	initialTotalProjects := 1 + len(linkedWorktrees)
 	if len(linkedWorktrees) > 0 {
 		if !isBackgroundChild {
@@ -2348,6 +2529,20 @@ func extractSymbolsWithFramework(ctx context.Context, extractor trace.SymbolExtr
 }
 
 func handleFileEvent(ctx context.Context, idx *indexer.Indexer, scanner *indexer.Scanner, extractor *trace.RegexExtractor, symbolStore *trace.GOBSymbolStore, rpgEncoder *rpg.RPGEncoder, vectorStore store.VectorStore, enabledLanguages []string, projectRoot string, cfg *config.Config, lastConfigWrite *time.Time, rpgManager *rpgRealtimeManager, event watcher.FileEvent, onActivity watchActivityObserver, onStats watchStatsObserver, processors ...*framework.ProcessorRegistry) (eventErr error) {
+	if event.Type == watcher.EventRules {
+		return handleRuleFileEvent(ctx, idx, symbolStore, rpgEncoder, rpgManager, enabledLanguages, event)
+	}
+	if event.Type == watcher.EventDirUnobserved {
+		// Recorded, not scanned: files created in it from now on are indexed
+		// by their own events.
+		if err := idx.AddCoverageGap(indexer.GapNewDirContentsUnknown, fmt.Sprintf("%s appeared while watching; existing contents are not imported; existing subfolders are not watched until an explicit rescan", filepath.ToSlash(event.Path))); err != nil {
+			log.Printf("Warning: %v", err)
+		}
+		return nil
+	}
+	if event.Type == watcher.EventDirRemoved {
+		return handleDirRemovedEvent(ctx, idx, symbolStore, rpgEncoder, rpgManager, enabledLanguages, event)
+	}
 	allowed, err := scanner.AllowsPath(event.Path)
 	if err != nil {
 		return &watcher.FatalError{Operation: "check queued file policy", Path: event.Path, Cause: err}
@@ -2355,7 +2550,20 @@ func handleFileEvent(ctx context.Context, idx *indexer.Indexer, scanner *indexer
 	if !allowed {
 		return nil
 	}
+	// Journal the path before the index is touched. It stays journaled until
+	// its result is durably saved, so a crash or a failed embed replays this
+	// one path at the next start instead of needing a scan to find it.
+	if err := idx.JournalPending(event.Path); err != nil {
+		log.Printf("Warning: %v", err)
+		if gapErr := idx.AddCoverageGap(indexer.GapUnobservedWindow, "a live change could not be journaled: "+err.Error()); gapErr != nil {
+			log.Printf("Warning: %v", gapErr)
+		}
+	}
+	applied := false
 	defer func() {
+		if applied {
+			idx.ResolvePending(event.Path)
+		}
 		if eventErr == nil {
 			persistScanSnapshot(ctx, idx, false)
 		}
@@ -2414,6 +2622,7 @@ func handleFileEvent(ctx context.Context, idx *indexer.Indexer, scanner *indexer
 			return
 		}
 		if fileInfo == nil {
+			applied = true
 			return // File was skipped (binary, too large, etc.)
 		}
 
@@ -2423,6 +2632,7 @@ func handleFileEvent(ctx context.Context, idx *indexer.Indexer, scanner *indexer
 			return
 		}
 		if !needsReindex {
+			applied = true
 			log.Printf("Skipped unchanged %s", event.Path)
 			return
 		}
@@ -2432,6 +2642,7 @@ func handleFileEvent(ctx context.Context, idx *indexer.Indexer, scanner *indexer
 			log.Printf("Failed to index %s: %v", event.Path, err)
 			return
 		}
+		applied = true
 		log.Printf("Indexed %s (%d chunks)", event.Path, chunks)
 
 		// Report stats (files/chunks)
@@ -2510,6 +2721,7 @@ func handleFileEvent(ctx context.Context, idx *indexer.Indexer, scanner *indexer
 			log.Printf("Failed to remove %s from index: %v", event.Path, err)
 			return
 		}
+		applied = true
 		// Also remove from symbol index. Only traced files have entries, and
 		// a lazy store must not load to delete nothing.
 		if isTracedLanguage(strings.ToLower(filepath.Ext(event.Path)), enabledLanguages) {
@@ -2542,6 +2754,68 @@ func handleFileEvent(ctx context.Context, idx *indexer.Indexer, scanner *indexer
 		}
 		log.Printf("Removed %s from index", event.Path)
 	}
+	return nil
+}
+
+// handleRuleFileEvent applies a changed .gitignore or .grepaiignore: that one
+// file is re-read, indexed files the new rules exclude are removed (decided
+// from the saved snapshot, nothing is walked), and the record states that
+// newly included files need an explicit rescan.
+func handleRuleFileEvent(ctx context.Context, idx *indexer.Indexer, symbolStore *trace.GOBSymbolStore, rpgEncoder *rpg.RPGEncoder, rpgManager *rpgRealtimeManager, enabledLanguages []string, event watcher.FileEvent) error {
+	removed, err := idx.ApplyRuleFileChange(event.Path, indexRemover(ctx, idx, symbolStore, rpgEncoder, rpgManager, enabledLanguages))
+	if indexer.IsPathPolicyError(err) {
+		return &watcher.FatalError{Operation: "apply ignore rule change", Path: event.Path, Cause: err}
+	}
+	if err != nil {
+		// The rules in memory may already be the new ones; say so instead of
+		// leaving a half-applied change unreported.
+		log.Printf("Failed to apply ignore rule change %s: %v", event.Path, err)
+		if gapErr := idx.AddCoverageGap(indexer.GapIgnoreRulesChanged, fmt.Sprintf("%s changed and could not be fully applied: %v", filepath.ToSlash(event.Path), err)); gapErr != nil {
+			log.Printf("Warning: %v", gapErr)
+		}
+	} else if removed > 0 {
+		log.Printf("Ignore rules changed (%s): removed %d now-excluded file(s) from the index", event.Path, removed)
+	}
+	persistScanSnapshot(ctx, idx, false)
+	return nil
+}
+
+// indexRemover deletes one path from the vector, symbol and RPG indexes.
+func indexRemover(ctx context.Context, idx *indexer.Indexer, symbolStore *trace.GOBSymbolStore, rpgEncoder *rpg.RPGEncoder, rpgManager *rpgRealtimeManager, enabledLanguages []string) func(string) error {
+	return func(path string) error {
+		if err := idx.RemoveFile(ctx, path); err != nil {
+			return err
+		}
+		if symbolStore != nil && isTracedLanguage(strings.ToLower(filepath.Ext(path)), enabledLanguages) {
+			if err := symbolStore.DeleteFile(ctx, path); err != nil {
+				return err
+			}
+		}
+		if rpgEncoder != nil {
+			if err := rpgEncoder.HandleFileEvent(ctx, "delete", path, nil); err != nil {
+				return err
+			}
+			if rpgManager != nil {
+				rpgManager.MarkFileDirty(path)
+			}
+		}
+		return nil
+	}
+}
+
+// handleDirRemovedEvent settles the indexed files under a watched folder
+// that was removed or moved out. Nothing is listed: paths come from the
+// saved snapshot, and each is dropped only when proven absent.
+func handleDirRemovedEvent(ctx context.Context, idx *indexer.Indexer, symbolStore *trace.GOBSymbolStore, rpgEncoder *rpg.RPGEncoder, rpgManager *rpgRealtimeManager, enabledLanguages []string, event watcher.FileEvent) error {
+	result, err := idx.ApplyDirRemoval(event.Path, indexRemover(ctx, idx, symbolStore, rpgEncoder, rpgManager, enabledLanguages))
+	if err != nil {
+		// Failed removals stay journaled and are disclosed as pending.
+		log.Printf("Failed to settle removed folder %s: %v", event.Path, err)
+	}
+	if result.Removed > 0 || len(result.Kept) > 0 || result.Failed > 0 {
+		log.Printf("Folder %s removed: dropped %d indexed file(s), kept %d not proven gone, %d removal(s) failed", event.Path, result.Removed, len(result.Kept), result.Failed)
+	}
+	persistScanSnapshot(ctx, idx, false)
 	return nil
 }
 
@@ -2803,6 +3077,7 @@ func startBackgroundWorkspaceWatch(logDir string, ws *config.Workspace) error {
 	if watchLogDir != "" {
 		extraArgs = append(extraArgs, "--log-dir", watchLogDir)
 	}
+	extraArgs = append(extraArgs, rescanArgs()...)
 
 	// Spawn background process
 	childPID, exitCh, err := watchSpawnWorkspace(logDir, ws.Name, extraArgs)
@@ -2831,8 +3106,6 @@ func startBackgroundWorkspaceWatch(logDir string, ws *config.Workspace) error {
 	fmt.Printf("Use 'grepai watch --workspace %s --stop' to stop the watcher\n", ws.Name)
 	return nil
 }
-
-const staleReconcileInterval = 5 * time.Minute
 
 func runWorkspaceWatchForeground(logDir string, ws *config.Workspace) error {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -2879,6 +3152,10 @@ func runWorkspaceWatchForeground(logDir string, ws *config.Workspace) error {
 			return fmt.Errorf("project path does not exist: %s (%s)", p.Name, p.Path)
 		}
 	}
+	rebuild, err := workspaceRebuildSelector(ws)
+	if err != nil {
+		return err
+	}
 
 	// Acquire every project lifetime lock before any workspace store is loaded.
 	// Store-specific Load/Persist locks are always nested inside these locks.
@@ -2918,15 +3195,24 @@ func runWorkspaceWatchForeground(logDir string, ws *config.Workspace) error {
 	// workspace: per-project instances exhaust fs.inotify.max_user_instances
 	// (128 by default) once a workspace has more than about a hundred projects.
 	backend, err := watcher.NewBackend()
-	if err != nil {
+	if errors.Is(err, watcher.ErrLiveWatchUnsupported) {
+		// No event source and no scanning substitute: every project is
+		// recorded as not watched. Explicit rescans still work.
+		log.Printf("Live file watching is unavailable: %v. Indexes change only through an explicit rescan.", err)
+		backend = nil
+	} else if err != nil {
 		abortStores = true
 		return fmt.Errorf("failed to create filesystem watcher for workspace %s: %w", ws.Name, err)
 	}
-	defer func() {
+	closeBackend := func() {
+		if backend == nil {
+			return
+		}
 		if err := backend.Close(); err != nil {
 			log.Printf("Warning: failed to close filesystem watcher: %v", err)
 		}
-	}()
+	}
+	defer closeBackend()
 
 	persistence := newWorkspacePersistence(30 * time.Second)
 	defer persistence.close()
@@ -2941,14 +3227,20 @@ func runWorkspaceWatchForeground(logDir string, ws *config.Workspace) error {
 			}
 		}
 	}
-	// A project whose symbol index fails to decode on its first lazy load is
-	// queued here for a full walk, which rebuilds the index.
-	symbolRebuilds := make(chan *workspaceProjectRuntime, len(ws.Projects))
+	var dormant []*projectDormantError
+	coverageFile := newWorkspaceCoverageWriter(logDir, ws.Name)
 	// Start each project's event writer before registering the next project.
-	// No scan, git probe, or RPG rebuild is on this startup path.
+	// No scan, git probe, store listing or RPG rebuild is on this startup path.
 	initialize := func(ctx context.Context, ws *config.Workspace, project config.ProjectEntry, emb embedder.Embedder, st store.VectorStore, backend *watcher.Backend, background bool) (*workspaceProjectRuntime, watchSource, error) {
-		runtime, w, err := initializeWorkspaceRuntime(ctx, ws, project, emb, st, backend, background)
+		runtime, w, err := initializeWorkspaceRuntimeMode(ctx, ws, project, emb, st, backend, background, rebuild(project.Name))
 		if runtime == nil {
+			// A project without a runtime is still reported: either nobody
+			// built it, or it could not be set up and nothing watches it.
+			var asleep *projectDormantError
+			if !errors.As(err, &asleep) {
+				asleep = &projectDormantError{project: project, coverage: unwatchedProjectCoverage(project.Path, err), reason: err.Error()}
+			}
+			dormant = append(dormant, asleep)
 			return runtime, w, err
 		}
 		if w != nil {
@@ -2956,14 +3248,17 @@ func runWorkspaceWatchForeground(logDir string, ws *config.Workspace) error {
 				_ = w.Close()
 				return runtime, nil, errWatchMutationAdmissionClosed
 			}
-			go monitorWorkspaceWatcher(workerCtx, runtime, mutationFence, func() { _ = backend.Close() }, withdrawReadiness, fatalChan)
+			go monitorWorkspaceWatcher(workerCtx, runtime, mutationFence, closeBackend, withdrawReadiness, fatalChan)
 		}
 		persistence.track(runtime)
-		runtime.symbolStore.SetLoadFailureHook(func(error) {
-			select {
-			case symbolRebuilds <- runtime:
-			default:
+		runtime.publishCoverage = coverageFile.refresh
+		// A symbol index that fails to decode is not rebuilt by walking the
+		// project; the gap is recorded and an explicit rescan repairs it.
+		runtime.symbolStore.SetLoadFailureHook(func(loadErr error) {
+			if err := runtime.idx.AddCoverageGap(indexer.GapSymbolIndexUnreadable, loadErr.Error()); err != nil {
+				log.Printf("Warning: %v", err)
 			}
+			coverageFile.refresh()
 		})
 		watchCfg := runtime.cfg.Watch
 		writer := startWorkspaceProjectWriter(workerCtx, mutationFence, runtime)
@@ -3039,28 +3334,24 @@ func runWorkspaceWatchForeground(logDir string, ws *config.Workspace) error {
 	defer signal.Stop(sigChan)
 	wsStopCh := daemon.StopChannel()
 
-	staleCount := len(projectsWithoutLiveWatch(runtimes))
-	staleNote := ""
-	if staleCount > 0 {
-		staleNote = fmt.Sprintf(" (%d without live file watching; rescanned every %d min)", staleCount, int(staleReconcileInterval/time.Minute))
+	// Say what each project's index can be trusted for. Nothing here scans.
+	replays := 0
+	for _, runtime := range runtimes {
+		if runtime.idx.PlanStartup(runtime.rebuild).Kind == indexer.StartupPaths {
+			replays++
+		}
 	}
+	coverageFile.announce(coverageFile.attach(runtimes, dormant), replays)
 	if !isBackgroundChild {
-		fmt.Printf("\nWatching %d projects for changes...%s (Press Ctrl+C to stop)\n", len(runtimes), staleNote)
+		fmt.Printf("\nWatching %d projects for changes... (Press Ctrl+C to stop)\n", len(watchers))
 	} else {
-		log.Printf("Watching %d projects for changes...%s", len(runtimes), staleNote)
+		log.Printf("Watching %d projects for changes...", len(watchers))
 	}
 
-	staleRequests := make(chan struct{}, 1)
-	workers = append(workers, startWorkspaceReconciliation(workerCtx, mutationFence, st, runtimes, staleRequests, symbolRebuilds))
+	workers = append(workers, startWorkspaceStartup(workerCtx, mutationFence, st, runtimes, coverageFile.refresh))
 	symbolIdle := reconcileDuration("GREPAI_SYMBOL_STORE_IDLE", defaultSymbolStoreIdle)
 	releaseTicker := time.NewTicker(symbolReleaseInterval(symbolIdle))
 	defer releaseTicker.Stop()
-	var reconcileTicks <-chan time.Time
-	if staleCount > 0 {
-		ticker := time.NewTicker(staleReconcileInterval)
-		defer ticker.Stop()
-		reconcileTicks = ticker.C
-	}
 	err = runWorkspaceWatchLoop(&workspaceWatchLoop{
 		ctx:               ctx,
 		store:             st,
@@ -3071,8 +3362,7 @@ func runWorkspaceWatchForeground(logDir string, ws *config.Workspace) error {
 		signals:           sigChan,
 		stops:             wsStopCh,
 		persistence:       persistence,
-		reconcileTicks:    reconcileTicks,
-		reconcileStale:    staleRequests,
+		coverage:          coverageFile,
 		releaseTicks:      releaseTicker.C,
 		symbolIdle:        symbolIdle,
 		stopForwarders:    stopForwarders,
@@ -3110,32 +3400,68 @@ type workspaceWatchEvent struct {
 }
 
 type workspaceProjectRuntime struct {
-	project                config.ProjectEntry
-	cfg                    *config.Config
-	idx                    *indexer.Indexer
-	scanner                *indexer.Scanner
-	extractor              *trace.RegexExtractor
-	processor              *framework.ProcessorRegistry
-	symbolStore            *trace.GOBSymbolStore
-	rpgEncoder             *rpg.RPGEncoder
-	rpgStore               rpg.RPGStore
-	vectorStore            store.VectorStore
-	tracedLanguages        []string
-	lastConfigWrite        time.Time
-	manager                *rpgRealtimeManager
-	watcher                watchSource
-	reconcileOps           chan reconcileOperation
-	lastIndexTime          time.Time
-	auxiliaryIndexesLoaded bool
+	project config.ProjectEntry
+	// publishCoverage writes the workspace aggregate and logs state changes.
+	// A build or replay calls it before its completion line, which Pumpkin
+	// treats as the end of that project's work. Nil in tests without one.
+	publishCoverage func()
+	cfg             *config.Config
+	idx             *indexer.Indexer
+	scanner         *indexer.Scanner
+	extractor       *trace.RegexExtractor
+	processor       *framework.ProcessorRegistry
+	symbolStore     *trace.GOBSymbolStore
+	rpgEncoder      *rpg.RPGEncoder
+	rpgStore        rpg.RPGStore
+	vectorStore     store.VectorStore
+	tracedLanguages []string
+	lastConfigWrite time.Time
+	manager         *rpgRealtimeManager
+	watcher         watchSource
+	reconcileOps    chan reconcileOperation
+	lastIndexTime   time.Time
+	// rebuild: the user explicitly asked to build or rescan this project.
+	rebuild bool
+	// liveGaps are conditions of this run (no live watching, directories not
+	// registered) that an explicit build does not cure; they are recorded
+	// again after the build clears the record.
+	liveGaps []liveCoverageGap
 }
 
-// initializeWorkspaceRuntime builds one project's indexer, symbol/RPG stores
-// and live file watcher. Watch registrations share the workspace's single
-// fsnotify backend. When the live watcher cannot be registered, the runtime is
-// still returned (with a nil watcher) alongside the registration error so the
-// caller can keep indexing that project without live events.
+type liveCoverageGap struct {
+	kind   indexer.GapKind
+	detail string
+}
+
+// recordLiveGaps writes this run's live-watching gaps into the record.
+func (r *workspaceProjectRuntime) recordLiveGaps() error {
+	for _, gap := range r.liveGaps {
+		if err := r.idx.AddCoverageGap(gap.kind, gap.detail); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// initializeWorkspaceRuntime builds one project's runtime for a start that
+// was not asked to rebuild it.
 func initializeWorkspaceRuntime(ctx context.Context, ws *config.Workspace, project config.ProjectEntry, emb embedder.Embedder, sharedStore store.VectorStore, backend *watcher.Backend, isBackgroundChild bool) (*workspaceProjectRuntime, watchSource, error) {
-	projectCfg := config.DefaultConfig()
+	return initializeWorkspaceRuntimeMode(ctx, ws, project, emb, sharedStore, backend, isBackgroundChild, false)
+}
+
+// initializeWorkspaceRuntimeMode builds one project's indexer, symbol/RPG
+// stores and live file watcher from saved state. Watch registrations share
+// the workspace's single fsnotify backend. Without rebuild it never lists
+// the tree, runs git or reads the store: a project that was never built (or
+// whose saved rules are gone) is returned as a projectDormantError and left
+// alone. With rebuild (an explicit rescan) rule files and directories are
+// discovered here and the walk follows in the startup queue. When the live
+// watcher cannot be registered, the runtime is still returned (with a nil
+// watcher) alongside the registration error, and the gap is recorded.
+func initializeWorkspaceRuntimeMode(ctx context.Context, ws *config.Workspace, project config.ProjectEntry, emb embedder.Embedder, sharedStore store.VectorStore, backend *watcher.Backend, isBackgroundChild bool, rebuild bool) (*workspaceProjectRuntime, watchSource, error) {
+	// A build saves config.yaml and later starts load it; the scan receipt
+	// below must not see that as a settings change.
+	projectCfg := config.DefaultConfigAsLoaded()
 	if config.Exists(project.Path) {
 		loadedCfg, err := config.Load(project.Path)
 		if err != nil {
@@ -3145,9 +3471,35 @@ func initializeWorkspaceRuntime(ctx context.Context, ws *config.Workspace, proje
 		}
 	}
 
-	// Saved rule files: no tree walk on restart. The startup plan refreshes
-	// them when git reports a changed .gitignore or .grepaiignore.
-	ignoreMatcher, err := indexer.NewSavedIgnoreMatcher(project.Path, projectCfg.Ignore, projectCfg.ExternalGitignore)
+	var ignoreMatcher *indexer.IgnoreMatcher
+	var err error
+	if rebuild {
+		if err := os.MkdirAll(config.GetConfigDir(project.Path), 0755); err != nil {
+			return nil, nil, fmt.Errorf("failed to create config folder: %w", err)
+		}
+		ignoreMatcher, err = indexer.NewIgnoreMatcher(project.Path, projectCfg.Ignore, projectCfg.ExternalGitignore)
+		if err == nil {
+			err = ignoreMatcher.SaveRuleFiles()
+		}
+	} else {
+		ignoreMatcher, err = indexer.NewSavedIgnoreMatcher(project.Path, projectCfg.Ignore, projectCfg.ExternalGitignore)
+		if errors.Is(err, indexer.ErrIgnoreRulesNotSaved) {
+			coverage, readErr := indexer.ReadCoverage(project.Path)
+			if readErr != nil {
+				return nil, nil, &projectDormantError{project: project, coverage: indexer.Coverage{Version: 1, State: indexer.CoverageUnbuilt, StoreMembership: "unverified", Gaps: []indexer.CoverageGap{}}, reason: fmt.Sprintf("coverage record unreadable: %v", readErr)}
+			}
+			if !coverage.Built {
+				return nil, nil, &projectDormantError{project: project, coverage: coverage, reason: "index not built"}
+			}
+			// Indexing live events without the ignore rules would embed
+			// everything the rules exclude.
+			coverage, gapErr := indexer.RecordCoverageGap(project.Path, indexer.GapIgnoreManifestMissing, "saved ignore rules are missing; live indexing is off")
+			if gapErr != nil {
+				log.Printf("Warning: %s: %v", project.Name, gapErr)
+			}
+			return nil, nil, &projectDormantError{project: project, coverage: coverage, reason: "saved ignore rules are missing"}
+		}
+	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to initialize ignore matcher: %w", err)
 	}
@@ -3173,12 +3525,17 @@ func initializeWorkspaceRuntime(ctx context.Context, ws *config.Workspace, proje
 		return nil, nil, fmt.Errorf("scan rules: %w", err)
 	}
 	idx.SetReconciliationScope(fmt.Sprintf("%x", sha256.Sum256(receipt)))
+	if !rebuild && !idx.Coverage().Built {
+		return nil, nil, &projectDormantError{project: project, coverage: idx.Coverage(), reason: "index not built"}
+	}
 	// Lazy: a workspace serves hundreds of projects and most are idle, so
 	// each index is read on first use and dropped again when idle. A file
-	// that fails to decode on that first use is rebuilt by a full walk.
+	// that is missing or fails to decode is recorded as a gap, not rebuilt.
 	symbolStore := trace.NewLazyGOBSymbolStore(config.GetSymbolIndexPath(project.Path), true)
-	_, symbolStatErr := os.Stat(config.GetSymbolIndexPath(project.Path))
-	auxiliaryIndexesLoaded := symbolStatErr == nil
+	var auxiliaryGaps []string
+	if _, err := os.Stat(config.GetSymbolIndexPath(project.Path)); err != nil {
+		auxiliaryGaps = append(auxiliaryGaps, "symbol index missing")
+	}
 
 	tracedLanguages := projectCfg.Trace.EnabledLanguages
 	if len(tracedLanguages) == 0 {
@@ -3191,10 +3548,10 @@ func initializeWorkspaceRuntime(ctx context.Context, ws *config.Workspace, proje
 	if projectCfg.RPG.Enabled {
 		rpgStore = rpg.NewGOBRPGStore(config.GetRPGIndexPath(project.Path))
 		if _, err := os.Stat(config.GetRPGIndexPath(project.Path)); err != nil {
-			auxiliaryIndexesLoaded = false
+			auxiliaryGaps = append(auxiliaryGaps, "RPG index missing")
 		}
 		if err := rpgStore.Load(ctx); err != nil {
-			auxiliaryIndexesLoaded = false
+			auxiliaryGaps = append(auxiliaryGaps, "RPG index unreadable")
 			log.Printf("Warning: failed to load RPG index for %s: %v", project.Path, err)
 		}
 
@@ -3227,31 +3584,106 @@ func initializeWorkspaceRuntime(ctx context.Context, ws *config.Workspace, proje
 	}
 
 	runtime := &workspaceProjectRuntime{
-		project:                project,
-		cfg:                    projectCfg,
-		lastIndexTime:          projectCfg.Watch.LastIndexTime,
-		auxiliaryIndexesLoaded: auxiliaryIndexesLoaded,
-		idx:                    idx,
-		scanner:                scanner,
-		extractor:              extractor,
-		processor:              processorRegistry,
-		symbolStore:            symbolStore,
-		rpgEncoder:             rpgEncoder,
-		rpgStore:               rpgStore,
-		vectorStore:            vectorStore,
-		tracedLanguages:        tracedLanguages,
-		manager:                manager,
+		project:         project,
+		cfg:             projectCfg,
+		lastIndexTime:   projectCfg.Watch.LastIndexTime,
+		rebuild:         rebuild,
+		idx:             idx,
+		scanner:         scanner,
+		extractor:       extractor,
+		processor:       processorRegistry,
+		symbolStore:     symbolStore,
+		rpgEncoder:      rpgEncoder,
+		rpgStore:        rpgStore,
+		vectorStore:     vectorStore,
+		tracedLanguages: tracedLanguages,
+		manager:         manager,
 	}
 
-	w := watcher.NewWatcherWithBackend(project.Path, ignoreMatcher, projectCfg.Watch.DebounceMs, backend)
-	if err := w.Start(ctx); err != nil {
-		// Start already aborted the watcher; detach it from the shared backend
-		// (Close on a shared watcher does not close the backend).
-		_ = w.Close()
-		return runtime, nil, fmt.Errorf("failed to start watcher: %w", err)
+	if !rebuild {
+		if err := recordWorkspaceRestart(ctx, runtime, ignoreMatcher, auxiliaryGaps); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	var w *watcher.Watcher
+	var watchErr error
+	if backend == nil {
+		watchErr = watcher.ErrLiveWatchUnsupported
+	} else {
+		w = watcher.NewWatcherWithBackend(project.Path, ignoreMatcher, projectCfg.Watch.DebounceMs, backend)
+		if rebuild {
+			watchErr = w.StartWithWalk(ctx)
+		} else {
+			watchErr = w.Start(ctx)
+		}
+		if watchErr != nil {
+			// Start already aborted the watcher; detach it from the shared backend
+			// (Close on a shared watcher does not close the backend).
+			_ = w.Close()
+		}
+	}
+	if watchErr != nil {
+		runtime.liveGaps = append(runtime.liveGaps, liveCoverageGap{indexer.GapNoLiveWatch, watchErr.Error()})
+		if err := runtime.recordLiveGaps(); err != nil {
+			return nil, nil, err
+		}
+		return runtime, nil, fmt.Errorf("failed to start watcher: %w", watchErr)
+	}
+	if missing := w.UnregisteredDirs(); missing > 0 {
+		runtime.liveGaps = append(runtime.liveGaps, liveCoverageGap{indexer.GapWatchDirsIncomplete, fmt.Sprintf("%d saved director(ies) could not be watched", missing)})
+		if err := runtime.recordLiveGaps(); err != nil {
+			_ = w.Close()
+			return nil, nil, err
+		}
 	}
 	runtime.watcher = w
 	return runtime, w, nil
+}
+
+// recordWorkspaceRestart writes what a start without a rescan knows it does
+// not know: the unobserved window, changed scan settings, missing auxiliary
+// indexes. A changed scope also drops the indexed files the current rules and
+// path policy exclude, decided from the saved snapshot (no file is read): an
+// excluded file must not stay searchable until someone rescans.
+func recordWorkspaceRestart(ctx context.Context, r *workspaceProjectRuntime, ignoreMatcher *indexer.IgnoreMatcher, auxiliaryGaps []string) error {
+	scopeKnown := r.idx.Coverage().HasGap(indexer.GapScopeChanged)
+	if err := r.idx.RecordRestart(); err != nil {
+		return err
+	}
+	if ignoreMatcher.SavedRulesStale() {
+		if err := r.idx.AddCoverageGap(indexer.GapIgnoreRulesChanged, "ignore settings changed since the rule files were saved"); err != nil {
+			return err
+		}
+	}
+	if len(auxiliaryGaps) > 0 {
+		if err := r.idx.AddCoverageGap(indexer.GapAuxIndexMissing, strings.Join(auxiliaryGaps, ", ")); err != nil {
+			return err
+		}
+	}
+	if scopeKnown || !r.idx.Coverage().HasGap(indexer.GapScopeChanged) {
+		return nil
+	}
+	removed, err := r.idx.PruneExcluded(func(path string) error {
+		if err := r.idx.RemoveFile(ctx, path); err != nil {
+			return err
+		}
+		if isTracedLanguage(strings.ToLower(filepath.Ext(path)), r.tracedLanguages) {
+			return r.symbolStore.DeleteFile(ctx, path)
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("remove excluded files of %s: %w", r.project.Name, err)
+	}
+	if removed > 0 {
+		log.Printf("[%s] removed %d indexed file(s) the current rules exclude", r.project.Name, removed)
+		if err := r.symbolStore.Persist(ctx); err != nil {
+			return err
+		}
+		return r.idx.PersistScanSnapshot(ctx, true)
+	}
+	return nil
 }
 
 func initializeWorkspaceStore(ctx context.Context, ws *config.Workspace) (store.VectorStore, error) {

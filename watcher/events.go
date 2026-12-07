@@ -73,9 +73,25 @@ func (w *Watcher) handleEvent(event fsnotify.Event) error {
 		return &FatalError{Operation: "watch root", Path: w.root, Cause: errWatchRootLost}
 	}
 
+	if event.Has(fsnotify.Remove) || event.Has(fsnotify.Rename) {
+		if w.forgetDir(event.Name) {
+			// A removed or moved-out folder reports no event per file inside
+			// it. The owner gets this one named receipt and settles the
+			// indexed paths under it from its own saved record.
+			w.debounceEvent(FileEvent{Type: EventDirRemoved, Path: relPath})
+			return nil
+		}
+	}
+
 	ignored, policyErr := w.ignore.ShouldIgnoreChecked(relPath)
 	if policyErr != nil {
 		return &FatalError{Operation: "check path policy", Path: event.Name, Cause: policyErr}
+	}
+	if !ignored && indexer.IsRuleFile(relPath) {
+		// Rule files are dot-named; they are the one kind that must not be
+		// dropped below, or a changed rule would never reach the index.
+		w.debounceEvent(FileEvent{Type: EventRules, Path: relPath})
+		return nil
 	}
 	if strings.HasPrefix(filepath.Base(relPath), ".") || ignored {
 		return nil
@@ -90,10 +106,7 @@ func (w *Watcher) handleEvent(event fsnotify.Event) error {
 			return &FatalError{Operation: "stat created path", Path: event.Name, Cause: err}
 		}
 		if info.IsDir() {
-			if err := w.addRecursive(event.Name, false); err != nil {
-				return &FatalError{Operation: "register new directory", Path: event.Name, Cause: err}
-			}
-			return nil
+			return w.registerNamedDir(event.Name, relPath)
 		}
 	}
 
@@ -119,6 +132,29 @@ func (w *Watcher) handleEvent(event fsnotify.Event) error {
 	return nil
 }
 
+// registerNamedDir watches the one directory a live event named. It does
+// not list it: whatever was already inside when the watch was added (a moved
+// or copied tree, `mkdir -p a/b`) was never reported by an event, and finding
+// it would be a scan. The owner is told the contents are unknown instead.
+func (w *Watcher) registerNamedDir(path, relPath string) error {
+	skip, policyErr := w.ignore.ShouldSkipDirChecked(relPath)
+	if policyErr != nil {
+		return &FatalError{Operation: "check path policy", Path: path, Cause: policyErr}
+	}
+	if skip {
+		return nil
+	}
+	if err := w.addWatch(path); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return &FatalError{Operation: "register new directory", Path: path, Cause: &RegistrationError{Operation: "add watch", Path: path, Cause: err}}
+	}
+	w.markDirsDirty()
+	w.debounceEvent(FileEvent{Type: EventDirUnobserved, Path: relPath})
+	return nil
+}
+
 func (w *Watcher) debounceEvent(event FileEvent) {
 	w.pendingMu.Lock()
 	defer w.pendingMu.Unlock()
@@ -126,13 +162,29 @@ func (w *Watcher) debounceEvent(event FileEvent) {
 		return
 	}
 	existing, exists := w.pending[event.Path]
-	if !exists || existing.Type != EventDelete || event.Type == EventDelete {
+	// A removal receipt must survive a later event on the same path (a
+	// folder recreated right after it was moved out), or the indexed files
+	// under it would never be settled.
+	if !exists || removalRank(event.Type) >= removalRank(existing.Type) {
 		w.pending[event.Path] = event
 	}
 	if w.timer != nil {
 		w.timer.Stop()
 	}
 	w.timer = time.AfterFunc(time.Duration(w.debounceMs)*time.Millisecond, w.flush)
+}
+
+// removalRank orders events on one path: a later event replaces a pending
+// one only if it ranks at least as high.
+func removalRank(t EventType) int {
+	switch t {
+	case EventDirRemoved:
+		return 2
+	case EventDelete:
+		return 1
+	default:
+		return 0
+	}
 }
 
 func (w *Watcher) flush() {
@@ -163,6 +215,12 @@ func (e EventType) String() string {
 		return "DELETE"
 	case EventRename:
 		return "RENAME"
+	case EventRules:
+		return "RULES"
+	case EventDirUnobserved:
+		return "DIR-UNOBSERVED"
+	case EventDirRemoved:
+		return "DIR-REMOVED"
 	default:
 		return "UNKNOWN"
 	}

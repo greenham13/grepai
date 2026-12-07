@@ -541,6 +541,15 @@ func GetRPGIndexPath(projectRoot string) string {
 	return filepath.Join(GetConfigDir(projectRoot), RPGIndexFileName)
 }
 
+// DefaultConfigAsLoaded is DefaultConfig with the defaults Load fills in, so a
+// project without a config file and one whose default config was saved and
+// read back compare equal.
+func DefaultConfigAsLoaded() *Config {
+	cfg := DefaultConfig()
+	cfg.applyDefaults()
+	return cfg
+}
+
 func Load(projectRoot string) (*Config, error) {
 	configPath := GetConfigPath(projectRoot)
 

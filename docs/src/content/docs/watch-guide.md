@@ -5,7 +5,7 @@ description: Real-time index updates with grepai watch
 
 ## File Watching
 
-`grepai watch` is the core daemon that maintains your codebase index. It performs an initial full scan and then monitors for file changes in real-time.
+`grepai watch` is the core daemon that maintains your codebase index. `grepai watch --rescan` builds the index with a full scan; every start then monitors for file changes in real-time without scanning.
 
 ### Features
 
@@ -21,7 +21,10 @@ description: Real-time index updates with grepai watch
 # Initialize grepai in your project
 grepai init
 
-# Start the watcher daemon
+# Build the index once, then keep watching
+grepai watch --rescan
+
+# Later starts: load the saved index and watch (no scan)
 grepai watch
 ```
 
@@ -32,7 +35,7 @@ Use `--no-ui` to force plain text output:
 grepai watch --no-ui
 ```
 
-Output:
+Output of `grepai watch --rescan --no-ui`:
 
 ```text
 Starting grepai watch in /path/to/project
@@ -53,8 +56,8 @@ Watching for changes... (Press Ctrl+C to stop)
 
 ```text
 +------------------+     +------------------+     +------------------+
-|   Initial Scan   | --> |   File Watcher   | --> |  Index Update    |
-|   (full index)   |     |   (fsnotify)     |     |  (incremental)   |
+|  Explicit Build  | --> |   File Watcher   | --> |  Index Update    |
+|   (--rescan)     |     |   (fsnotify)     |     |  (incremental)   |
 +------------------+     +------------------+     +------------------+
                                 |
                                 v
@@ -64,11 +67,45 @@ Watching for changes... (Press Ctrl+C to stop)
                         +------------------+
 ```
 
-1. **Initial scan**: Compares disk state with existing index, removes obsolete entries, indexes new files
+1. **Explicit build** (`--rescan` only): walks the project, compares disk state with the existing index, removes obsolete entries, indexes new files, and saves the ignore rules and the list of watched directories
 2. **RPG bootstrap (optional)**: When `rpg.enabled: true`, builds the RPG graph after symbol extraction
 3. **File watching**: Monitors filesystem events (create, modify, delete, rename)
 4. **Debouncing**: Batches rapid changes to avoid redundant indexing
 5. **Atomic updates**: Prevents duplicate vectors during updates
+
+### Starts never scan
+
+A watcher start without `--rescan` does not walk the project, run `git status`, or list the vector store. It works from saved state only:
+
+| Saved file (`.grepai/`) | Used for |
+|---|---|
+| `coverage.json` | What the index can be trusted for (see below) |
+| `ignore-files.gob` | The `.gitignore` / `.grepaiignore` files found by the last build |
+| `watch-dirs` | The directories to watch; registered one by one, never listed |
+| `pending-paths` | Changes a live event named that are not yet durably indexed; replayed at start |
+| `worktrees.json` | Linked git worktrees; refreshed when git adds or removes one |
+
+Consequences, all recorded instead of hidden:
+
+- A project that was never built stays unbuilt. `grepai watch` prints `Index not built for <root>: run 'grepai watch --rescan'` and waits.
+- Files changed while no watcher ran are not indexed until they change again or you run `--rescan`. Every restart records this as `unobserved-window`.
+- A directory that appears while watching is watched from then on. Its existing contents are not imported, and existing subfolders are not watched until an explicit rescan: `new-directory-contents-unknown`.
+- A watched directory that is deleted or moved out reports no event per file inside it. Its indexed files are taken from the saved snapshot, not by listing anything, and each is removed only when it is proven gone. A file that exists again, or one that cannot be checked (permission or IO error), stays indexed: `removed-directory-unverified`.
+- A changed `.gitignore` / `.grepaiignore` is re-read at once and newly excluded files leave the index; newly included files need `--rescan`: `ignore-rules-changed`.
+- An index built by an older grepai has no saved directory list, so it is not watched until one `--rescan`: `no-live-watch`.
+- On macOS there is no live watching (kqueue needs a descriptor per file, and the directory poller was a periodic scan). The index changes only through `--rescan`.
+
+#### Coverage
+
+`.grepai/coverage.json` holds `state` (`unbuilt`, `complete`, `stale`, `unavailable`), `built_at`, `pending`, `store_membership` (always `unverified`: the store is never listed to check it) and `gaps` (`kind`, `detail`, `since`; one per kind). Only `--rescan` clears gaps.
+
+```bash
+grepai status --no-ui           # appends "Coverage:" lines
+grepai status --coverage-json   # prints only the record
+grepai search "query" --json --coverage   # {"results": [...], "coverage": {...}}
+```
+
+Gap kinds: `unobserved-window`, `scope-changed`, `ignore-rules-changed`, `ignore-manifest-missing`, `no-live-watch`, `watch-dirs-incomplete`, `new-directory-contents-unknown`, `removed-directory-unverified`, `symbol-index-unreadable`, `aux-index-missing`, `build-incomplete`.
 
 ### What Gets Indexed
 
@@ -219,9 +256,9 @@ Use 'grepai watch --status' to check status
 Use 'grepai watch --stop' to stop the watcher
 ```
 
-The daemon waits for full initialization (embedder connection, initial scan) before returning success. Ready markers include the child PID, so a marker left by an older process cannot make a failed restart appear healthy.
+The daemon waits for full initialization (embedder connection, and the build when `--rescan` was given) before returning success. Ready markers include the child PID, so a marker left by an older process cannot make a failed restart appear healthy.
 
-It only reports ready after every required filesystem watch is registered. If registration fails at startup or while adding a newly created directory, fsnotify stops unexpectedly, or the internal event queue fills, the watcher exits instead of continuing with partial or stale coverage. Fatal observation immediately rejects new mutations, cancels in-flight mutation contexts, and stops watcher event ownership; readiness is withdrawn once admitted event, periodic persistence, and background RPG work quiesces. Fatal shutdown deliberately does **not** flush derived indexes because their state is no longer trustworthy. The next startup performs a full repair scan. Workspace and multi-worktree modes apply the same fence across their full readiness scope: one fatal watcher error prevents admission in every project and stops the watcher.
+It only reports ready after every required filesystem watch is registered. If registration fails at startup or while adding a newly created directory, fsnotify stops unexpectedly, or the internal event queue fills, the watcher exits instead of continuing with partial or stale coverage. Fatal observation immediately rejects new mutations, cancels in-flight mutation contexts, and stops watcher event ownership; readiness is withdrawn once admitted event, periodic persistence, and background RPG work quiesces. Fatal shutdown deliberately does **not** flush derived indexes because their state is no longer trustworthy. The next startup does not repair by scanning; run `grepai watch --rescan`. Workspace and multi-worktree modes apply the same fence across their full readiness scope: one fatal watcher error prevents admission in every project and stops the watcher.
 
 #### Checking Status
 

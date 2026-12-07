@@ -26,6 +26,8 @@ type Indexer struct {
 	snapshot       *scanSnapshot
 	reconcileScope string
 	scanMetadata   func(context.Context) ([]FileMeta, []string, error)
+	pending        *pendingJournal
+	coverage       *coverageRecord
 }
 
 type IndexStats struct {
@@ -76,6 +78,27 @@ func NewIndexer(
 		processor = processors[0]
 	}
 
+	snapshot := loadScanSnapshot(root)
+	pending := loadPendingJournal(root)
+	snapshot.pending = pending
+	coverage := loadCoverageRecord(root, snapshot.legacy.built, snapshot.legacy.scope, snapshot.legacy.modTime, pending.unresolved)
+	if snapshot.legacy.built {
+		// One-time carry-over from a build that kept its receipt and recheck
+		// list in the snapshot. The old file is rewritten only after both
+		// have a new durable home; until then every start retries.
+		seedErr := pending.seed(snapshot.legacy.dirty)
+		if seedErr != nil {
+			log.Printf("Warning: could not carry over %d pending change(s) for %s: %v", len(snapshot.legacy.dirty), root, seedErr)
+		}
+		if seedErr == nil && (coverage.adoptedLegacy || coverage.get().Built) {
+			snapshot.mu.Lock()
+			snapshot.dirty = true
+			snapshot.mu.Unlock()
+			if err := snapshot.save(true); err != nil {
+				log.Printf("Warning: could not rewrite scan snapshot for %s: %v", root, err)
+			}
+		}
+	}
 	return &Indexer{
 		root:          root,
 		store:         st,
@@ -84,8 +107,10 @@ func NewIndexer(
 		scanner:       scanner,
 		processor:     processor,
 		lastIndexTime: lastIndexTime,
-		snapshot:      loadScanSnapshot(root),
+		snapshot:      snapshot,
 		scanMetadata:  scanner.ScanMetadataContext,
+		pending:       pending,
+		coverage:      coverage,
 	}
 }
 

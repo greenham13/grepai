@@ -121,8 +121,9 @@ func monitorWorkspaceWatcher(ctx context.Context, runtime *workspaceProjectRunti
 type workspaceRuntimeInitializer func(context.Context, *config.Workspace, config.ProjectEntry, embedder.Embedder, store.VectorStore, *watcher.Backend, bool) (*workspaceProjectRuntime, watchSource, error)
 
 // initializeWorkspaceRuntimes attaches live file watching where the OS lets it.
-// Reconciliation is queued only after all runtimes have started. A project whose
-// registration fails keeps its runtime for paced scans without live updates.
+// The startup queue runs only after all runtimes have started. A project whose
+// registration fails keeps its runtime (journal replay and explicit rescans
+// still work) and its record says it is not watched; nothing scans it.
 func initializeWorkspaceRuntimes(ctx context.Context, ws *config.Workspace, emb embedder.Embedder, sharedStore store.VectorStore, backend *watcher.Backend, isBackgroundChild bool, initialize workspaceRuntimeInitializer) (map[string]*workspaceProjectRuntime, []watchSource, error) {
 	runtimes := make(map[string]*workspaceProjectRuntime, len(ws.Projects))
 	watchers := make([]watchSource, 0, len(ws.Projects))
@@ -139,10 +140,16 @@ func initializeWorkspaceRuntimes(ctx context.Context, ws *config.Workspace, emb 
 				return runtimes, watchers, err
 			}
 			if runtime == nil {
+				var dormant *projectDormantError
+				if errors.As(err, &dormant) {
+					// Not a failure: nobody asked for this project to be built.
+					log.Printf("Project %s (%s) is not watched: %v", project.Name, project.Path, err)
+					continue
+				}
 				log.Printf("Warning: failed to initialize runtime for %s: %v", project.Name, err)
 				continue
 			}
-			log.Printf("Warning: live file watching is off for project %s (%s): %v. Its index will update through paced reconciliation.", project.Name, project.Path, err)
+			log.Printf("Warning: live file watching is off for project %s (%s): %v. Its index changes only through an explicit rescan.", project.Name, project.Path, err)
 			runtime.watcher = nil
 			runtimes[canonicalPath(project.Path)] = runtime
 			continue

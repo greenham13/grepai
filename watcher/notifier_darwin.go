@@ -2,10 +2,13 @@
 
 package watcher
 
-// newNotifier polls on macOS: fsnotify's kqueue backend holds an open
-// descriptor for every file under every watched directory, so a 100k-file
-// root takes the whole system past kern.maxfiles. FSEvents needs cgo, which
-// the Pumpkin helper is built without.
+// newNotifier has no usable event source on macOS. fsnotify's kqueue backend
+// lists every watched directory and holds an open descriptor for every file
+// in it, which takes a large code root past kern.maxfiles. The directory
+// poller that replaced it re-listed every directory every interval, which is
+// a periodic scan. FSEvents needs cgo, which the Pumpkin helper is built
+// without. Until one of those changes, live watching is reported as
+// unsupported instead of being emulated by scanning.
 func newNotifier() (notifier, error) {
-	return newPollNotifier(pollIntervalFromEnv()), nil
+	return nil, ErrLiveWatchUnsupported
 }

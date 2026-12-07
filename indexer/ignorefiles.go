@@ -49,20 +49,22 @@ func (m *IgnoreMatcher) manifestKey() string {
 	return fmt.Sprintf("%x", sha256.Sum256(raw))
 }
 
-func loadIgnoreManifest(root, key string) ([]IgnoreFileRecord, bool) {
+// loadIgnoreManifest returns the saved records and the settings key they
+// were saved under.
+func loadIgnoreManifest(root string) ([]IgnoreFileRecord, string, bool) {
 	f, err := os.Open(ignoreManifestPath(root))
 	if err != nil {
-		return nil, false
+		return nil, "", false
 	}
 	defer f.Close()
 	var manifest ignoreManifest
 	if err := gob.NewDecoder(f).Decode(&manifest); err != nil {
-		return nil, false
+		return nil, "", false
 	}
-	if manifest.Version != ignoreManifestVersion || manifest.Key != key {
-		return nil, false
+	if manifest.Version != ignoreManifestVersion {
+		return nil, "", false
 	}
-	return manifest.Files, true
+	return manifest.Files, manifest.Key, true
 }
 
 func saveIgnoreManifest(root, key string, records []IgnoreFileRecord) error {
@@ -87,10 +89,10 @@ func saveIgnoreManifest(root, key string, records []IgnoreFileRecord) error {
 	return os.Rename(f.Name(), dest)
 }
 
-// discoverIgnoreFiles lists rule files through git's index and untracked
-// listing (no tree walk by grepai). It falls back to the walk for non-git
-// roots, and when a .grepaiignore negation can re-include gitignored folders:
-// git does not list rule files inside those.
+// discoverIgnoreFiles finds the rule files for an explicit build: through
+// git's index and untracked listing, or by walking the tree for non-git roots
+// and when a .grepaiignore negation can re-include gitignored folders (git
+// does not list rule files inside those). Watcher starts never call it.
 func (m *IgnoreMatcher) discoverIgnoreFiles() ([]IgnoreFileRecord, error) {
 	records, err := gitIgnoreFiles(m.projectRoot, "", 0)
 	if err != nil {
@@ -122,6 +124,17 @@ func (m *IgnoreMatcher) discoverIgnoreFiles() ([]IgnoreFileRecord, error) {
 }
 
 var errNotGitRepo = errors.New("not a git work tree")
+
+// gitProbeTimeout bounds one git listing during explicit rule discovery;
+// GREPAI_GIT_PROBE_TIMEOUT overrides.
+func gitProbeTimeout() time.Duration {
+	if value := os.Getenv("GREPAI_GIT_PROBE_TIMEOUT"); value != "" {
+		if d, err := time.ParseDuration(value); err == nil && d > 0 {
+			return d
+		}
+	}
+	return 60 * time.Second
+}
 
 // gitIgnoreFiles returns rule files git tracks or would show as untracked
 // under root, plus those of nested repositories (git lists a nested
@@ -234,31 +247,53 @@ func (m *IgnoreMatcher) RuleFile(rel string) ([]byte, bool) {
 	return nil, false
 }
 
-// RefreshRuleFiles rediscovers the rule files and swaps them in when they
-// differ from the loaded set. It reports whether the rules changed.
-func (m *IgnoreMatcher) RefreshRuleFiles() (bool, error) {
-	records, err := m.discoverIgnoreFiles()
-	if err != nil {
+// ReloadRuleFile re-reads one named rule file and swaps the rules in when
+// its content differs from the loaded copy. It reads only that file. It
+// reports whether the rules changed; the manifest is saved when they did.
+func (m *IgnoreMatcher) ReloadRuleFile(rel string) (bool, error) {
+	rel = filepath.ToSlash(rel)
+	content, err := os.ReadFile(filepath.Join(m.projectRoot, filepath.FromSlash(rel)))
+	removed := errors.Is(err, os.ErrNotExist)
+	if err != nil && !removed {
 		return false, err
 	}
 	m.rulesMu.RLock()
-	current := m.files
+	current, before := m.allRecords, m.files
 	m.rulesMu.RUnlock()
-	// Compare after the same policy filtering setFiles applies.
-	probe := &IgnoreMatcher{policy: m.policy, projectRoot: m.projectRoot, extraDirs: m.extraDirs, extraMatcher: m.extraMatcher}
-	if err := probe.setFiles(records); err != nil {
-		return false, err
+	records := make([]IgnoreFileRecord, 0, len(current)+1)
+	found := false
+	for _, record := range current {
+		if record.Path != rel {
+			records = append(records, record)
+			continue
+		}
+		found = true
+		if removed {
+			continue
+		}
+		if bytes.Equal(record.Content, content) {
+			return false, nil
+		}
+		records = append(records, IgnoreFileRecord{Path: rel, Content: content})
 	}
-	if equalRecords(probe.files, current) {
-		return false, nil
+	if !found {
+		if removed {
+			return false, nil
+		}
+		records = append(records, IgnoreFileRecord{Path: rel, Content: content})
 	}
+	sortWalkOrder(records)
 	if err := m.setFiles(records); err != nil {
 		return false, err
 	}
 	if err := saveIgnoreManifest(m.projectRoot, m.manifestKey(), records); err != nil {
 		return true, fmt.Errorf("save ignore-file manifest: %w", err)
 	}
-	return true, nil
+	m.rulesMu.RLock()
+	after := m.files
+	m.rulesMu.RUnlock()
+	// A rule file inside an excluded folder changes the manifest, not the rules.
+	return !equalRecords(before, after), nil
 }
 
 func equalRecords(a, b []IgnoreFileRecord) bool {
