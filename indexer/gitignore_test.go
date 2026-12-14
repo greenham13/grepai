@@ -45,16 +45,16 @@ secret.txt
 		{"README.md", false, "readme file"},
 
 		// Directory patterns (build/)
-		{"build", true, "build directory itself"},
+		{"build/", true, "build directory itself"},
 		{"build/app.go", true, "file inside build"},
 		{"build/sub/file.go", true, "nested file inside build"},
 
 		// Directory patterns (node_modules/)
-		{"node_modules", true, "node_modules directory itself"},
+		{"node_modules/", true, "node_modules directory itself"},
 		{"node_modules/lodash/index.js", true, "file inside node_modules"},
 
 		// Directory patterns (vendor/)
-		{"vendor", true, "vendor directory itself"},
+		{"vendor/", true, "vendor directory itself"},
 		{"vendor/github.com/pkg/main.go", true, "file inside vendor"},
 
 		// Wildcard patterns (*.log)
@@ -92,7 +92,7 @@ func TestIgnoreMatcher_ExtraPatterns(t *testing.T) {
 	}{
 		{".git", true},
 		{".grepai", true},
-		{"node_modules", true},
+		{"node_modules/", true},
 		{"__pycache__", true},
 		{"src/main.go", false},
 		{".git/config", true}, // basename is "config", but parent is .git
@@ -134,13 +134,13 @@ func TestIgnoreMatcher_CombinedPatterns(t *testing.T) {
 		source   string
 	}{
 		// From .gitignore
-		{"build", true, ".gitignore"},
+		{"build/", true, ".gitignore"},
 		{"build/main.go", true, ".gitignore"},
 		{"app.log", true, ".gitignore"},
 
 		// From extra patterns
 		{".git", true, "extra"},
-		{"vendor", true, "extra"},
+		{"vendor/", true, "extra"},
 
 		// Not ignored
 		{"src/main.go", false, "none"},
@@ -192,7 +192,7 @@ func TestIgnoreMatcher_DirectoryPatternWithTrailingSlash(t *testing.T) {
 
 	// The directory "build" (without trailing slash) should be ignored
 	// when the pattern is "build/" (with trailing slash)
-	if !matcher.ShouldIgnore("build") {
+	if !matcher.ShouldIgnore("build/") {
 		t.Error("ShouldIgnore(\"build\") = false, expected true for pattern \"build/\"")
 	}
 
@@ -309,18 +309,18 @@ generated/
 		{"debug.log", true, "root pattern *.log in root"},
 		{"src/app.log", true, "root pattern *.log in src"},
 		{"docs/notes.log", true, "root pattern *.log in docs"},
-		{"build", true, "root pattern build/ directory"},
+		{"build/", true, "root pattern build/ directory"},
 		{"build/app.go", true, "root pattern build/ content"},
 
 		// src/.gitignore patterns only apply in src/
 		{"src/temp.tmp", true, "src pattern *.tmp in src"},
-		{"src/generated", true, "src pattern generated/ in src"},
+		{"src/generated/", true, "src pattern generated/ in src"},
 		{"src/generated/code.go", true, "src pattern generated/ content"},
 		{"temp.tmp", false, "src pattern *.tmp should NOT apply in root"},
 		{"docs/temp.tmp", false, "src pattern *.tmp should NOT apply in docs"},
 
 		// docs/.gitignore patterns only apply in docs/
-		{"docs/_draft", true, "docs pattern _draft/ in docs"},
+		{"docs/_draft/", true, "docs pattern _draft/ in docs"},
 		{"docs/_draft/article.md", true, "docs pattern _draft/ content"},
 		{"_draft", false, "docs pattern _draft/ should NOT apply in root"},
 		{"src/_draft", false, "docs pattern _draft/ should NOT apply in src"},
@@ -470,12 +470,12 @@ build/
 	}{
 		// From external gitignore
 		{"file.external", true, "external pattern *.external"},
-		{"external-dir", true, "external pattern external-dir/"},
+		{"external-dir/", true, "external pattern external-dir/"},
 		{"external-dir/file.go", true, "external pattern external-dir/ content"},
 
 		// From project .gitignore
 		{"debug.log", true, "project pattern *.log"},
-		{"build", true, "project pattern build/"},
+		{"build/", true, "project pattern build/"},
 		{"build/app.go", true, "project pattern build/ content"},
 
 		// Not ignored
@@ -577,7 +577,7 @@ func TestGrepaiIgnore_BasicExclusion(t *testing.T) {
 		expected bool
 		desc     string
 	}{
-		{"secret-data", true, "directory excluded by .grepaiignore"},
+		{"secret-data/", true, "directory excluded by .grepaiignore"},
 		{"secret-data/keys.go", true, "file inside excluded dir"},
 		{"models.generated.go", true, "file matching .grepaiignore wildcard"},
 		{"src/models.generated.go", true, "nested file matching .grepaiignore wildcard"},
@@ -627,7 +627,7 @@ func TestGrepaiIgnore_Negation(t *testing.T) {
 		expected bool
 		desc     string
 	}{
-		{"vendor", false, "vendor dir re-included by .grepaiignore"},
+		{"vendor/", false, "vendor dir re-included by .grepaiignore"},
 		{"vendor/pkg/main.go", false, "file in vendor re-included"},
 		{"main.go", false, "regular file not affected"},
 	}
@@ -678,9 +678,9 @@ func TestGrepaiIgnore_SelectiveNegation(t *testing.T) {
 		expected bool
 		desc     string
 	}{
-		{"vendor/important", false, "vendor/important re-included"},
+		{"vendor/important/", false, "vendor/important re-included"},
 		{"vendor/important/lib.go", false, "file in vendor/important re-included"},
-		{"vendor/other", true, "vendor/other still excluded"},
+		{"vendor/other/", true, "vendor/other still excluded"},
 		{"vendor/other/lib.go", true, "file in vendor/other still excluded"},
 	}
 
@@ -713,7 +713,7 @@ func TestGrepaiIgnore_OverridesExtraPatterns(t *testing.T) {
 	}
 
 	// .grepaiignore should override the extra pattern
-	if matcher.ShouldIgnore("vendor") {
+	if matcher.ShouldIgnore("vendor/") {
 		t.Error("ShouldIgnore(\"vendor\") = true, expected false (.grepaiignore should override extra patterns)")
 	}
 	if matcher.ShouldIgnore("vendor/pkg/main.go") {
@@ -782,7 +782,7 @@ func TestGrepaiIgnore_NotPresent(t *testing.T) {
 		path     string
 		expected bool
 	}{
-		{"build", true},
+		{"build/", true},
 		{"build/app.go", true},
 		{"debug.log", true},
 		{"main.go", false},
@@ -955,7 +955,7 @@ func TestGrepaiIgnore_DoesNotOverrideNestedGitignore(t *testing.T) {
 		desc     string
 	}{
 		// Root .grepaiignore !generated/ should NOT override src/.gitignore generated/
-		{"src/generated", true, "src/.gitignore generated/ wins over root .grepaiignore"},
+		{"src/generated/", true, "src/.gitignore generated/ wins over root .grepaiignore"},
 		{"src/generated/code.go", true, "file in src/generated still ignored by nested .gitignore"},
 	}
 
@@ -999,7 +999,7 @@ func TestGrepaiIgnore_OverridesSameLevelGitignore(t *testing.T) {
 	}{
 		{"generated", false, "generated re-included by same-level .grepaiignore"},
 		{"generated/code.go", false, "file in generated re-included"},
-		{"src/generated", false, "src/generated also re-included (root gitignore + root grepaiignore)"},
+		{"src/generated/", false, "src/generated also re-included (root gitignore + root grepaiignore)"},
 		{"src/generated/code.go", false, "file in src/generated re-included"},
 	}
 
@@ -1045,7 +1045,7 @@ func TestGrepaiIgnore_NestedOverridesNestedGitignore(t *testing.T) {
 		expected bool
 		desc     string
 	}{
-		{"src/generated", false, "src/generated re-included by same-level src/.grepaiignore"},
+		{"src/generated/", false, "src/generated re-included by same-level src/.grepaiignore"},
 		{"src/generated/code.go", false, "file in src/generated re-included"},
 	}
 
@@ -1080,7 +1080,7 @@ func TestShouldIgnore_RootDotPath(t *testing.T) {
 	}
 
 	// Hidden directories should still be ignored
-	if !matcher.ShouldIgnore(".hidden") {
+	if !matcher.ShouldIgnore(".hidden/") {
 		t.Error("ShouldIgnore(\".hidden\") = false, expected true")
 	}
 

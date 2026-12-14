@@ -345,7 +345,7 @@ func (w *Watcher) addRecursive(root string, rootRequired bool) error {
 				return filepath.SkipDir
 			}
 			// Directory is not skipped; watch it if not individually ignored
-			ignored, policyErr := w.ignore.ShouldIgnoreChecked(relPath)
+			ignored, policyErr := w.ignore.ShouldIgnoreChecked(relPath + "/")
 			if policyErr != nil {
 				return &RegistrationError{Operation: "check path policy", Path: path, Cause: policyErr}
 			}

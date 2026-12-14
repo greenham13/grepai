@@ -43,9 +43,10 @@ type nestedMatcher struct {
 // "full" uses original patterns (with negations) for the actual decision.
 // "any" uses all patterns converted to positive for detecting if the file has an opinion.
 type grepaiMatcher struct {
-	full    *ignore.GitIgnore // Matcher with original patterns (including negations)
-	any     *ignore.GitIgnore // Matcher with all patterns as positive (for detection)
-	baseDir string            // relative path from project root
+	full         *ignore.GitIgnore // Matcher with original patterns (including negations)
+	any          *ignore.GitIgnore // Matcher with all patterns as positive (for detection)
+	baseDir      string            // relative path from project root
+	hasNegations bool
 }
 
 type IgnoreMatcher struct {
@@ -239,7 +240,7 @@ func (m *IgnoreMatcher) configPrunesDir(rel string) bool {
 			return true
 		}
 	}
-	return m.extraMatcher != nil && (m.extraMatcher.MatchesPath(rel) || m.extraMatcher.MatchesPath(rel+"/"))
+	return matchesPath(m.extraMatcher, rel, true)
 }
 
 // setFiles replaces the compiled rule files. Policy-excluded folders are
@@ -323,25 +324,25 @@ func (m *IgnoreMatcher) ruleFileExcluded(rel string) (bool, error) {
 func (m *IgnoreMatcher) shouldIgnore(path string) bool {
 	m.rulesMu.RLock()
 	defer m.rulesMu.RUnlock()
-	return m.shouldIgnoreLocked(path)
+	return m.shouldIgnoreLocked(path, strings.HasSuffix(path, "/"))
 }
 
-func (m *IgnoreMatcher) shouldIgnoreLocked(path string) bool {
+func (m *IgnoreMatcher) shouldIgnoreLocked(path string, isDir bool) bool {
 	// The root directory itself ("." from filepath.Rel) must never be ignored.
 	// Patterns like ".*/" would otherwise match "." and cause the entire
 	// directory tree to be skipped.
-	if path == "." {
+	if filepath.Clean(path) == "." {
 		return false
 	}
 
 	normalizedPath := filepath.ToSlash(path)
 
-	if m.hardExcluded(normalizedPath) {
+	if m.hardExcluded(normalizedPath, isDir) {
 		return true
 	}
 
 	// Phase 1: Check if .grepaiignore has an opinion
-	result, hasOpinion, grepaiBaseDir := m.evalGrepaiIgnore(normalizedPath)
+	result, hasOpinion, grepaiBaseDir := m.evalGrepaiIgnore(normalizedPath, isDir)
 	if hasOpinion {
 		if result {
 			return true // .grepaiignore says ignore → always respect
@@ -349,14 +350,14 @@ func (m *IgnoreMatcher) shouldIgnoreLocked(path string) bool {
 		// .grepaiignore says don't ignore (negation).
 		// Only override .gitignore at the same level or shallower.
 		// If a deeper .gitignore ignores this path, respect the .gitignore.
-		if ignored, gitBaseDir := m.evalGitIgnoreWithLevel(normalizedPath); ignored && len(gitBaseDir) > len(grepaiBaseDir) {
+		if ignored, gitBaseDir := m.evalGitIgnoreWithLevel(normalizedPath, isDir); ignored && len(gitBaseDir) > len(grepaiBaseDir) {
 			return true // Deeper .gitignore wins over shallower .grepaiignore
 		}
 		return false
 	}
 
 	// Phase 2: No .grepaiignore opinion, delegate to .gitignore + extra patterns
-	return m.evalGitIgnore(normalizedPath)
+	return m.evalGitIgnore(normalizedPath, isDir)
 }
 
 // ShouldSkipDir determines if a directory can be skipped entirely via filepath.SkipDir.
@@ -365,7 +366,7 @@ func (m *IgnoreMatcher) shouldIgnoreLocked(path string) bool {
 func (m *IgnoreMatcher) shouldSkipDir(path string) bool {
 	m.rulesMu.RLock()
 	defer m.rulesMu.RUnlock()
-	if !m.shouldIgnoreLocked(path) {
+	if !m.shouldIgnoreLocked(path, true) {
 		return false // Not ignored, don't skip
 	}
 
@@ -373,28 +374,30 @@ func (m *IgnoreMatcher) shouldSkipDir(path string) bool {
 
 	// Nothing below a hard-excluded dir can come back unless the root
 	// .grepaiignore re-includes something.
-	if !m.hasRootNegations && m.hardExcluded(normalizedPath) {
+	if !m.hasRootNegations && m.hardExcluded(normalizedPath, true) {
 		return true
 	}
 
 	// If .grepaiignore explicitly says to ignore this dir → safe to skip
-	if result, hasOpinion, _ := m.evalGrepaiIgnore(normalizedPath); hasOpinion {
+	if result, hasOpinion, _ := m.evalGrepaiIgnore(normalizedPath, true); hasOpinion {
 		return result
 	}
 
-	// Ignored by gitignore/extra patterns. If no negations in any .grepaiignore → safe to skip
-	if !m.hasGrepaiNegations {
-		return true
+	// Only rules in intersecting subtrees can re-include a descendant.
+	for _, gm := range m.grepaiMatchers {
+		base := filepath.ToSlash(gm.baseDir)
+		if gm.hasNegations && (base == "" || base == normalizedPath ||
+			strings.HasPrefix(normalizedPath, base+"/") || strings.HasPrefix(base, normalizedPath+"/")) {
+			return false
+		}
 	}
-
-	// There are negation patterns: files inside might be re-included, don't skip
-	return false
+	return true
 }
 
 // evalGrepaiIgnore checks .grepaiignore matchers for the path.
 // Returns (result, hasOpinion, baseDir) where baseDir is the directory level of the matching .grepaiignore.
 // The most specific matcher (longest baseDir) wins.
-func (m *IgnoreMatcher) evalGrepaiIgnore(normalizedPath string) (bool, bool, string) {
+func (m *IgnoreMatcher) evalGrepaiIgnore(normalizedPath string, isDir bool) (bool, bool, string) {
 	var bestMatch *grepaiMatcher
 	bestBaseLen := -1
 
@@ -409,7 +412,7 @@ func (m *IgnoreMatcher) evalGrepaiIgnore(normalizedPath string) (bool, bool, str
 		}
 
 		// Check if the "any" matcher detects this path (any pattern matches, positive or negative)
-		if gm.any.MatchesPath(relPath) || gm.any.MatchesPath(relPath+"/") {
+		if matchesPath(gm.any, relPath, isDir) {
 			if len(gm.baseDir) > bestBaseLen {
 				bestMatch = gm
 				bestBaseLen = len(gm.baseDir)
@@ -422,17 +425,7 @@ func (m *IgnoreMatcher) evalGrepaiIgnore(normalizedPath string) (bool, bool, str
 	}
 
 	relPath := matcherRelPath(normalizedPath, bestMatch.baseDir)
-	// The full matcher (with negations) gives the final answer.
-	// Check both with and without trailing slash. The trailing-slash variant
-	// is more specific (matches directory patterns), so if it says "not ignored"
-	// (negation matched), that takes precedence.
-	matchPlain := bestMatch.full.MatchesPath(relPath)
-	matchSlash := bestMatch.full.MatchesPath(relPath + "/")
-	if matchPlain && !matchSlash {
-		// The trailing-slash check negated the match → not ignored
-		return false, true, bestMatch.baseDir
-	}
-	return matchPlain || matchSlash, true, bestMatch.baseDir
+	return matchesPath(bestMatch.full, relPath, isDir), true, bestMatch.baseDir
 }
 
 // hardExcluded reports whether the path, or a folder above it, is excluded by
@@ -440,11 +433,11 @@ func (m *IgnoreMatcher) evalGrepaiIgnore(normalizedPath string) (bool, bool, str
 // external gitignore, or a root .grepaiignore exclusion of a parent folder.
 // A root .grepaiignore negation that matches the path itself still wins, as
 // documented upstream.
-func (m *IgnoreMatcher) hardExcluded(normalizedPath string) bool {
+func (m *IgnoreMatcher) hardExcluded(normalizedPath string, isDir bool) bool {
 	if m.extraMatcher == nil && m.externalMatcher == nil && m.rootGrepai == nil {
 		return false
 	}
-	if result, opinion := m.rootGrepaiDecision(normalizedPath); opinion && !result {
+	if result, opinion := m.rootGrepaiDecision(normalizedPath, isDir); opinion && !result {
 		return false
 	}
 	for i := 0; i < len(normalizedPath); i++ {
@@ -454,11 +447,11 @@ func (m *IgnoreMatcher) hardExcluded(normalizedPath string) bool {
 	}
 	// The path itself: only config/external. A root .grepaiignore match on
 	// the path keeps upstream's nested-override behaviour (phase 1).
-	return m.configOrExternal(normalizedPath)
+	return m.configOrExternal(normalizedPath, isDir)
 }
 
-func (m *IgnoreMatcher) configOrExternal(p string) bool {
-	if matchesEither(m.extraMatcher, p) || matchesEither(m.externalMatcher, p) {
+func (m *IgnoreMatcher) configOrExternal(p string, isDir bool) bool {
+	if matchesPath(m.extraMatcher, p, isDir) || matchesPath(m.externalMatcher, p, isDir) {
 		return true
 	}
 	base := filepath.Base(p)
@@ -481,10 +474,10 @@ func (m *IgnoreMatcher) hardDir(p string) bool {
 		return cached
 	}
 	var hard bool
-	if result, opinion := m.rootGrepaiDecision(p); opinion {
+	if result, opinion := m.rootGrepaiDecision(p, true); opinion {
 		hard = result
 	} else {
-		hard = m.configOrExternal(p)
+		hard = m.configOrExternal(p, true)
 	}
 	m.hardDirMu.Lock()
 	if m.hardDirCache == nil {
@@ -497,34 +490,32 @@ func (m *IgnoreMatcher) hardDir(p string) bool {
 
 // rootGrepaiDecision evaluates only the root .grepaiignore, with the same
 // plain/trailing-slash rule as evalGrepaiIgnore.
-func (m *IgnoreMatcher) rootGrepaiDecision(p string) (bool, bool) {
+func (m *IgnoreMatcher) rootGrepaiDecision(p string, isDir bool) (bool, bool) {
 	gm := m.rootGrepai
 	if gm == nil {
 		return false, false
 	}
-	if !gm.any.MatchesPath(p) && !gm.any.MatchesPath(p+"/") {
+	if !matchesPath(gm.any, p, isDir) {
 		return false, false
 	}
-	matchPlain := gm.full.MatchesPath(p)
-	matchSlash := gm.full.MatchesPath(p + "/")
-	if matchPlain && !matchSlash {
-		return false, true
-	}
-	return matchPlain || matchSlash, true
+	return matchesPath(gm.full, p, isDir), true
 }
 
-func matchesEither(gi *ignore.GitIgnore, p string) bool {
-	return gi != nil && (gi.MatchesPath(p) || gi.MatchesPath(p+"/"))
+func matchesPath(gi *ignore.GitIgnore, p string, isDir bool) bool {
+	if isDir {
+		p = strings.TrimSuffix(p, "/") + "/"
+	}
+	return gi != nil && gi.MatchesPath(p)
 }
 
 // evalGitIgnore checks extra dirs and .gitignore matchers (original ShouldIgnore logic).
-func (m *IgnoreMatcher) evalGitIgnore(normalizedPath string) bool {
-	ignored, _ := m.evalGitIgnoreWithLevel(normalizedPath)
+func (m *IgnoreMatcher) evalGitIgnore(normalizedPath string, isDir bool) bool {
+	ignored, _ := m.evalGitIgnoreWithLevel(normalizedPath, isDir)
 	return ignored
 }
 
 // evalGitIgnoreWithLevel checks .gitignore/extra patterns and returns the deepest matching level.
-func (m *IgnoreMatcher) evalGitIgnoreWithLevel(normalizedPath string) (bool, string) {
+func (m *IgnoreMatcher) evalGitIgnoreWithLevel(normalizedPath string, isDir bool) (bool, string) {
 	found := false
 	deepestBaseDir := ""
 
@@ -544,7 +535,7 @@ func (m *IgnoreMatcher) evalGitIgnoreWithLevel(normalizedPath string) (bool, str
 			continue
 		}
 
-		if nm.matcher.MatchesPath(relPath) || nm.matcher.MatchesPath(relPath+"/") {
+		if matchesPath(nm.matcher, relPath, isDir) {
 			if !found || len(nm.baseDir) > len(deepestBaseDir) {
 				deepestBaseDir = nm.baseDir
 				found = true
@@ -598,8 +589,9 @@ func compileGrepaiIgnoreContent(content []byte) (grepaiMatcher, bool) {
 	}
 
 	return grepaiMatcher{
-		full: ignore.CompileIgnoreLines(fullLines...),
-		any:  ignore.CompileIgnoreLines(anyLines...),
+		hasNegations: hasNegations,
+		full:         ignore.CompileIgnoreLines(fullLines...),
+		any:          ignore.CompileIgnoreLines(anyLines...),
 	}, hasNegations
 }
 

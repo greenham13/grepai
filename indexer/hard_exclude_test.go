@@ -76,7 +76,7 @@ func TestHardExclude_ExternalGitignoreFolderBeatsNestedReinclude(t *testing.T) {
 		t.Fatal(err)
 	}
 	cases := map[string]bool{
-		"app-worktree-1":      true,
+		"app-worktree-1/":     true,
 		"app-worktree-1/b.go": true,
 		"app/data.csv":        true, // nested "!*" no longer re-includes global file patterns
 		"app/c.go":            false,

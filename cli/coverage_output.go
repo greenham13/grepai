@@ -10,6 +10,7 @@ import (
 	"github.com/yoanbernabeu/grepai/config"
 	"github.com/yoanbernabeu/grepai/daemon"
 	"github.com/yoanbernabeu/grepai/indexer"
+	"github.com/yoanbernabeu/grepai/internal/fileutil"
 )
 
 var (
@@ -53,7 +54,11 @@ func projectCoverageNow(projectRoot string) (indexer.Coverage, string, error) {
 	if err != nil {
 		return indexer.Coverage{}, "unknown", err
 	}
-	if resolveWatcherRuntimeStatus(projectRoot).running {
+	live, err := fileutil.LiveWatchActive(projectRoot)
+	if err != nil {
+		return indexer.Coverage{}, "unknown", err
+	}
+	if live {
 		return c, "running", nil
 	}
 	return withoutWatcher(c, c.BuiltAt), "not-running", nil

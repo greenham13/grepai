@@ -1352,8 +1352,6 @@ func watchProjectWithEventObserverAndFence(ctx context.Context, projectRoot stri
 			}
 		}
 	}
-	// Pumpkin reads this line, and the change lines the watch loop prints.
-	log.Printf("[%s] coverage: %s", projectRoot, idx.Coverage().Summary())
 
 	emitInitialStatsSnapshot(startupCtx, st, symbolStore, projectRoot, onStats)
 
@@ -1427,6 +1425,16 @@ func watchProjectWithEventObserverAndFence(ctx context.Context, projectRoot stri
 		return fmt.Errorf("watcher failed before event admission for %s: %w", projectRoot, errWatchMutationAdmissionClosed)
 	}
 	defer mutationFence.removeWatcher(w)
+	closeLive, err := fileutil.AcquireLiveWatchLock(projectRoot)
+	if err != nil {
+		return fmt.Errorf("publish live watch for %s: %w", projectRoot, err)
+	}
+	defer func() {
+		if err := closeLive(); err != nil {
+			log.Printf("Warning: release live watch for %s: %v", projectRoot, err)
+		}
+	}()
+	log.Printf("[%s] coverage: %s", projectRoot, idx.Coverage().Summary())
 	finishStartup()
 
 	if err := mutationFence.ready(func() error {

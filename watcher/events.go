@@ -83,6 +83,19 @@ func (w *Watcher) handleEvent(event fsnotify.Event) error {
 		}
 	}
 
+	if event.Has(fsnotify.Create) && filepath.Base(relPath) != ".grepai" && filepath.Base(relPath) != ".git" {
+		info, err := w.statPath(event.Name)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return &FatalError{Operation: "stat created path", Path: event.Name, Cause: err}
+		}
+		if info.IsDir() {
+			return w.registerNamedDir(event.Name, relPath)
+		}
+	}
+
 	ignored, policyErr := w.ignore.ShouldIgnoreChecked(relPath)
 	if policyErr != nil {
 		return &FatalError{Operation: "check path policy", Path: event.Name, Cause: policyErr}
@@ -95,19 +108,6 @@ func (w *Watcher) handleEvent(event fsnotify.Event) error {
 	}
 	if strings.HasPrefix(filepath.Base(relPath), ".") || ignored {
 		return nil
-	}
-
-	if event.Has(fsnotify.Create) {
-		info, err := w.statPath(event.Name)
-		if err != nil {
-			if os.IsNotExist(err) {
-				return nil
-			}
-			return &FatalError{Operation: "stat created path", Path: event.Name, Cause: err}
-		}
-		if info.IsDir() {
-			return w.registerNamedDir(event.Name, relPath)
-		}
 	}
 
 	ext := strings.ToLower(filepath.Ext(event.Name))

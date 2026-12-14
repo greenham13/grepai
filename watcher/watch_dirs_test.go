@@ -71,6 +71,31 @@ func forbidWalk(t *testing.T, w *Watcher) {
 // directory removed while stopped is dropped; one created while stopped is
 // not found (the caller's unobserved-window record covers it), and live
 // events in the saved directories still arrive.
+func TestExplicitBuildWatchesRootWithHiddenDirectoryIgnore(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, ".gitignore"), []byte(".*/\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	w := newTestWatcher(t, root)
+	if err := w.StartWithWalk(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := watchedDirs(w); len(got) != 1 || got[0] != "." {
+		t.Fatalf("watched = %v", got)
+	}
+	if err := os.WriteFile(filepath.Join(root, "live.go"), []byte("package main"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	waitForEvent(t, w, FileEvent{Type: EventCreate, Path: "live.go"})
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := loadWatchDirs(w.dirsPath)
+	if err != nil || len(saved) != 1 || saved[0] != "." {
+		t.Fatalf("saved = %v, %v", saved, err)
+	}
+}
+
 func TestRestartRegistersSavedDirsWithoutListing(t *testing.T) {
 	root := t.TempDir()
 	mkdirs(t, root, "a/b", "c")

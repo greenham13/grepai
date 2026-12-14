@@ -37,6 +37,30 @@ func TestCreateDirectoryNamedLikeSourceRegistersOnlyItself(t *testing.T) {
 	}
 }
 
+func TestCreatedFoldersUseDirectoryRulesWithoutWalking(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, ".gitignore"), []byte("*\n!*.*\n!*/\nblocked/\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	w := newTestWatcher(t, root)
+	defer w.Close()
+	forbidWalk(t, w)
+	added := map[string]bool{}
+	w.addWatch = func(path string) error { added[filepath.Base(path)] = true; return nil }
+	for _, dir := range []string{"pkg", ".github", "blocked"} {
+		target := filepath.Join(root, dir)
+		if err := os.Mkdir(target, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.handleEvent(fsnotify.Event{Name: target, Op: fsnotify.Create}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !added["pkg"] || !added[".github"] || added["blocked"] || len(added) != 2 {
+		t.Fatalf("registered = %v", added)
+	}
+}
+
 func TestRuntimeVanishedDirectoryAddENOENTIsIgnored(t *testing.T) {
 	root := t.TempDir()
 	w := newTestWatcher(t, root)
