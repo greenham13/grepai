@@ -321,7 +321,7 @@ func (r *workspaceProjectRuntime) reconcileSymbols(ctx context.Context) func(str
 		if !isTracedLanguage(strings.ToLower(filepath.Ext(path)), r.tracedLanguages) {
 			return nil
 		}
-		if !changed && !r.lastIndexTime.IsZero() && !time.Unix(meta.ModTime, 0).After(r.lastIndexTime) && r.symbolStore.IsFileIndexed(path) {
+		if !meta.IsSymlink && !changed && !r.lastIndexTime.IsZero() && !time.Unix(meta.ModTime, 0).After(r.lastIndexTime) && r.symbolStore.IsFileIndexed(path) {
 			if version, ok := r.symbolStore.GetFileExtractorVersion(path); ok && version == r.extractor.Version() {
 				return nil
 			}

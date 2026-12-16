@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"io"
 	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -110,6 +111,7 @@ type FileInfo struct {
 }
 
 type FileMeta struct {
+	IsSymlink   bool
 	Path        string
 	Size        int64
 	ModTime     int64
@@ -263,6 +265,26 @@ func (s *Scanner) scanMetadata(ctx context.Context, strict bool) ([]FileMeta, []
 			}
 			return nil
 		}
+		isSymlink := d.Type()&os.ModeSymlink != 0
+		if isSymlink {
+			// The alias path already passed policy; a target I/O failure is not a
+			// policy failure and must not stop the watcher.
+			info, err = os.Stat(path)
+			if os.IsNotExist(err) {
+				return nil
+			}
+			if err != nil {
+				if strict {
+					return err
+				}
+				log.Printf("Skipping symlink %s: %v", relPath, err)
+				return nil
+			}
+		}
+
+		if info.IsDir() {
+			return nil // Never descend through a directory symlink.
+		}
 
 		// Skip large files
 		if info.Size() > maxFileSize {
@@ -271,6 +293,7 @@ func (s *Scanner) scanMetadata(ctx context.Context, strict bool) ([]FileMeta, []
 		}
 
 		files = append(files, FileMeta{
+			IsSymlink:   isSymlink,
 			Path:        relPath,
 			Size:        info.Size(),
 			ModTime:     info.ModTime().Unix(),
@@ -337,8 +360,15 @@ func (s *Scanner) Scan() ([]FileInfo, []string, error) {
 		}
 
 		info, err := d.Info()
+		if err == nil && d.Type()&os.ModeSymlink != 0 {
+			info, err = os.Stat(path)
+		}
 		if err != nil {
 			return nil
+		}
+
+		if info.IsDir() {
+			return nil // Never descend through a directory symlink.
 		}
 
 		// Skip large files

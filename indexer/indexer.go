@@ -300,7 +300,8 @@ func (idx *Indexer) decideFileScanChecked(ctx context.Context, fileMeta FileMeta
 		return fileScanDecision{countAsSkipped: true}, nil
 	}
 	entry, hadSnapshot := idx.snapshot.get(fileMeta.Path)
-	if hadSnapshot && entry.ModTime == fileMeta.ModTimeNano && entry.Size == fileMeta.Size && entry.Chunks > 0 {
+	// Alias targets can change without changing either link or target metadata.
+	if !fileMeta.IsSymlink && hadSnapshot && entry.ModTime == fileMeta.ModTimeNano && entry.Size == fileMeta.Size && entry.Chunks > 0 {
 		return fileScanDecision{countAsSkipped: true}, nil
 	}
 
@@ -315,7 +316,7 @@ func (idx *Indexer) decideFileScanChecked(ctx context.Context, fileMeta FileMeta
 	// (e.g., a prior indexing run created the document but failed to embed).
 	// A snapshot mismatch is evidence of a change, even when its mtime is
 	// older than the cutoff (for example a checkout restoring timestamps).
-	if !hadSnapshot && !idx.lastIndexTime.IsZero() && doc != nil && len(doc.ChunkIDs) > 0 {
+	if !fileMeta.IsSymlink && !hadSnapshot && !idx.lastIndexTime.IsZero() && doc != nil && len(doc.ChunkIDs) > 0 {
 		fileModTime := time.Unix(fileMeta.ModTime, 0)
 		if fileModTime.Before(idx.lastIndexTime) || fileModTime.Equal(idx.lastIndexTime) {
 			idx.snapshot.record(FileInfo{Path: fileMeta.Path, ModTimeNano: fileMeta.ModTimeNano, Size: fileMeta.Size, Hash: doc.Hash}, len(doc.ChunkIDs))

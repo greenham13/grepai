@@ -852,7 +852,7 @@ func runInitialScan(ctx context.Context, idx *indexer.Indexer, scanner *indexer.
 		// mtime fast-path must also check the extractor signature —
 		// otherwise an upgrade that ships better extraction never
 		// re-processes files whose source didn't change.
-		if !lastIndexTime.IsZero() {
+		if !file.IsSymlink && !lastIndexTime.IsZero() {
 			fileModTime := time.Unix(file.ModTime, 0)
 			if (fileModTime.Before(lastIndexTime) || fileModTime.Equal(lastIndexTime)) && symbolStore.IsFileIndexed(file.Path) {
 				if v, ok := symbolStore.GetFileExtractorVersion(file.Path); ok && v == extractor.Version() {
