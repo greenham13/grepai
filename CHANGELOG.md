@@ -16,7 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A changed `.gitignore` / `.grepaiignore` is applied live: that file is re-read and newly excluded files leave the index.
 - Linked worktrees come from a saved registry and git worktree-folder events instead of a 3-second `git worktree list` poll.
 - Watcher logs state coverage for tools that read them: `startup: no scan; P project(s) replay saved changes, U not built, S stale, X unavailable, C complete` once, then `[name] coverage: <state>` for every project and again on each change, and `coverage changed: ...` when the counts change. A build or replay publishes its new state before its `Initial scan complete` / `replayed` line.
-- Saved work from older builds remains usable: a scan receipt, or a nonempty decoded snapshot together with a named nonempty local `index.gob`, reports built with unknown source coverage. Missing saved rules or watch directories still prevent live updates until an explicit rescan. No startup scan repairs those gaps.
+- Saved work from older builds remains usable: a scan receipt, or a nonempty decoded snapshot together with a named nonempty local `index.gob` or a `config.yaml` whose `store.backend` is `qdrant` or `postgres`, reports built with unknown source coverage. Missing saved rules or watch directories still prevent live updates until an explicit rescan. No startup scan repairs those gaps.
 
 ### Fixed
 

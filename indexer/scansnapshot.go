@@ -77,9 +77,9 @@ func loadScanSnapshot(root string) *scanSnapshot {
 	}
 	s.onDisk = true
 	// Old single-project builds saved entries but no git receipt. A named
-	// local store plus those entries proves saved work, not full coverage.
+	// store plus those entries proves saved work, not full coverage.
 	if len(entries) > 0 {
-		if info, err := os.Stat(filepath.Join(config.GetConfigDir(root), "index.gob")); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
+		if namedStoreHoldsWork(root) {
 			s.legacy.built = true
 			if snapshotInfo, err := f.Stat(); err == nil {
 				s.legacy.modTime = snapshotInfo.ModTime()
@@ -102,6 +102,20 @@ func loadScanSnapshot(root string) *scanSnapshot {
 		s.legacy.dirty = meta.GitDirty
 	}
 	return s
+}
+
+// namedStoreHoldsWork: a nonempty local index.gob, or a configured Qdrant or
+// Postgres store, which keeps its documents outside .grepai (F-832). Entries
+// are recorded only after the store accepted them. One small read, no walk.
+func namedStoreHoldsWork(root string) bool {
+	if info, err := os.Stat(filepath.Join(config.GetConfigDir(root), "index.gob")); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
+		return true
+	}
+	cfg, err := config.Load(root)
+	if err != nil {
+		return false
+	}
+	return cfg.Store.Backend == "qdrant" || cfg.Store.Backend == "postgres"
 }
 
 func (s *scanSnapshot) get(path string) (scanSnapshotEntry, bool) {

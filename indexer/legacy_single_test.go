@@ -76,3 +76,56 @@ func TestLegacySnapshotAloneDoesNotClaimSavedIndex(t *testing.T) {
 		}
 	}
 }
+
+// F-832: old single-project builds saved entries and an empty receipt. A
+// Qdrant or Postgres store keeps its documents outside .grepai (no index.gob),
+// so its configured backend must count as the saved store.
+func TestLegacySingleProjectRemoteStoreKeepsSavedCoverage(t *testing.T) {
+	for _, backend := range []string{"qdrant", "postgres"} {
+		t.Run(backend, func(t *testing.T) {
+			root := t.TempDir()
+			dir := filepath.Join(root, ".grepai")
+			if err := os.MkdirAll(dir, 0755); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := os.ReadFile(filepath.Join("testdata", "legacy-single-546d18a", "scan-snapshot.gob"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "scan-snapshot.gob"), raw, 0644); err != nil {
+				t.Fatal(err)
+			}
+			cfg := "store:\n  backend: " + backend + "\n"
+			if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(cfg), 0644); err != nil {
+				t.Fatal(err)
+			}
+			c, err := ReadCoverage(root)
+			if err != nil || !c.Built || c.State != CoverageStale || !c.HasGap(GapUnobservedWindow) {
+				t.Fatalf("legacy %s coverage = %+v, %v", backend, c, err)
+			}
+		})
+	}
+}
+
+// A gob config without index.gob holds no saved store, so it stays unbuilt.
+func TestLegacySnapshotGobConfigWithoutStoreStaysUnbuilt(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, ".grepai")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join("testdata", "legacy-single-546d18a", "scan-snapshot.gob"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "scan-snapshot.gob"), raw, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("store:\n  backend: gob\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	c, err := ReadCoverage(root)
+	if err != nil || c.Built || c.State != CoverageUnbuilt {
+		t.Fatalf("gob config without index.gob claimed saved work: %+v, %v", c, err)
+	}
+}
