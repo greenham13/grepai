@@ -50,7 +50,10 @@ func TestQdrantSearchPathFilter(t *testing.T) {
 			calls := 0
 			qdrant.RegisterPointsServer(server, &pathSearchServer{query: func(request *qdrant.QueryPoints) (*qdrant.QueryResponse, error) {
 				calls++
-				if !tc.filter || ((fail || unsupported) && request.GetFilter() == nil) {
+				if tc.filter && unsupported && request.GetFilter() == nil {
+					t.Errorf("unfiltered whole-collection query after the scoped query was rejected: %v", request)
+				}
+				if !tc.filter || (fail && request.GetFilter() == nil) {
 					wantLimit := uint64(2)
 					if prefix != "" {
 						wantLimit = 4
@@ -106,11 +109,18 @@ func TestQdrantSearchPathFilter(t *testing.T) {
 				t.Fatalf("wrong results: %+v", results)
 			}
 			if tc.filter {
+				// An old server (before 1.19) rejects MatchPrefix. The scope must
+				// not be dropped silently: one call, a visible error naming the path.
 				unsupported = true
 				calls = 0
 				results, err = s.Search(ctx, []float32{1, 0}, 2, SearchOptions{PathPrefix: prefix})
-				if err != nil || calls != 2 || len(results) != 2 || results[0].Chunk.FilePath != prefix+"/a.go" {
-					t.Fatalf("fallback: calls=%d results=%+v error=%v", calls, results, err)
+				if err == nil || results != nil || calls != 1 {
+					t.Fatalf("rejected scope: calls=%d results=%+v error=%v", calls, results, err)
+				}
+				for _, want := range []string{"prefix unsupported", prefix, "1.19.0"} {
+					if !strings.Contains(err.Error(), want) {
+						t.Fatalf("rejected scope error %q lacks %q", err, want)
+					}
 				}
 				unsupported = false
 			}
@@ -119,18 +129,15 @@ func TestQdrantSearchPathFilter(t *testing.T) {
 			if _, err := s.Search(ctx, []float32{1, 0}, 2, SearchOptions{PathPrefix: prefix}); err == nil || !strings.Contains(err.Error(), "query failed") {
 				t.Fatalf("lost query error: %v", err)
 			}
-			wantCalls := 1
-			if tc.filter {
-				wantCalls = 2
-			}
-			if calls != wantCalls {
-				t.Fatalf("calls=%d want %d", calls, wantCalls)
+			if calls != 1 {
+				t.Fatalf("calls=%d want 1: a failed query is never retried without its filter", calls)
 			}
 		})
 	}
 }
 
 // Opt in against a local Qdrant; only this unique collection is ever written.
+// GREPAI_TEST_QDRANT_PORT selects the gRPC port (default 6334).
 func TestQdrantSearchPathFilterLive(t *testing.T) {
 	if os.Getenv("GREPAI_TEST_QDRANT") != "1" {
 		t.Skip("set GREPAI_TEST_QDRANT=1 for local Qdrant on port 6334")
@@ -138,7 +145,7 @@ func TestQdrantSearchPathFilterLive(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	name := "test_grepai_path_" + strings.ReplaceAll(uuid.NewString(), "-", "")
-	s, err := NewQdrantStore(ctx, "127.0.0.1", 6334, false, name, "", 2)
+	s, err := NewQdrantStore(ctx, "127.0.0.1", liveQdrantPort(t), false, name, "", 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -218,5 +225,60 @@ func TestQdrantSearchPathFilterLive(t *testing.T) {
 	results, err = s.Search(ctx, []float32{1, 0}, 2, SearchOptions{})
 	if err != nil || len(results) != 2 || results[0].Score < 0.99 {
 		t.Fatalf("unscoped: %+v %v", results, err)
+	}
+}
+
+func liveQdrantPort(t *testing.T) int {
+	t.Helper()
+	port := 6334
+	if raw := os.Getenv("GREPAI_TEST_QDRANT_PORT"); raw != "" {
+		if _, err := fmt.Sscanf(raw, "%d", &port); err != nil || port <= 0 || port > 65535 {
+			t.Fatalf("GREPAI_TEST_QDRANT_PORT=%q is not a port", raw)
+		}
+	}
+	return port
+}
+
+// Opt in against a local Qdrant older than 1.19 (GREPAI_TEST_QDRANT_OLD=1):
+// the scoped search must fail visibly instead of answering from the whole
+// collection. Only this unique collection is ever written.
+func TestQdrantSearchPathFilterLiveOldServer(t *testing.T) {
+	if os.Getenv("GREPAI_TEST_QDRANT_OLD") != "1" {
+		t.Skip("set GREPAI_TEST_QDRANT_OLD=1 for a local Qdrant before 1.19")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	name := "test_grepai_path_old_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	s, err := NewQdrantStore(ctx, "127.0.0.1", liveQdrantPort(t), false, name, "", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := s.client.DeleteCollection(ctx, name); err != nil {
+			t.Error(err)
+		}
+		if err := s.client.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	var points []*qdrant.PointStruct
+	for i, p := range []string{"ws/other/a.go", "ws/project/src/best.go"} {
+		payload, err := s.buildChunkPayload(Chunk{FilePath: p})
+		if err != nil {
+			t.Fatal(err)
+		}
+		points = append(points, &qdrant.PointStruct{Id: qdrant.NewIDNum(uint64(i + 1)), Vectors: qdrant.NewVectors(1, 0), Payload: payload})
+	}
+	if _, err := s.client.Upsert(ctx, &qdrant.UpsertPoints{CollectionName: name, Wait: qdrant.PtrOf(true), Points: points}); err != nil {
+		t.Fatal(err)
+	}
+	results, err := s.Search(ctx, []float32{1, 0}, 2, SearchOptions{PathPrefix: "ws/project/src"})
+	if err == nil || results != nil || !strings.Contains(err.Error(), "1.19.0") {
+		t.Fatalf("old server scoped search: results=%+v err=%v", results, err)
+	}
+	if results, err := s.Search(ctx, []float32{1, 0}, 2, SearchOptions{}); err != nil || len(results) != 2 {
+		t.Fatalf("old server unscoped search: %+v %v", results, err)
 	}
 }

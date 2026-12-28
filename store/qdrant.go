@@ -23,6 +23,10 @@ func sanitizeUTF8(s string) string {
 	return strings.ToValidUTF8(s, "\uFFFD")
 }
 
+// qdrantMinPrefixVersion is the first Qdrant release whose MatchPrefix filter
+// Search relies on; older servers reject it with InvalidArgument.
+const qdrantMinPrefixVersion = "1.19.0"
+
 type QdrantStore struct {
 	client         *qdrant.Client
 	collectionName string
@@ -374,12 +378,13 @@ func (s *QdrantStore) Search(ctx context.Context, queryVector []float32, limit i
 		WithPayload:    qdrant.NewWithPayloadInclude("file_path", "start_line", "end_line", "content", "hash", "updated_at"),
 	}
 	searchResult, err := s.client.Query(ctx, request)
-	if err != nil && filter != nil {
-		log.Printf("Warning: Qdrant prefix query failed; retrying with client path filtering: %v", err)
-		request.Filter = nil
-		searchResult, err = s.client.Query(ctx, request)
-	}
 	if err != nil {
+		if filter != nil {
+			// Never fall back to an unfiltered query: on a large collection it
+			// scans the whole HNSW graph from disk and returns hits outside the
+			// requested path (or none), while hiding that the scope was dropped.
+			return nil, fmt.Errorf("failed to search within path %q: %w (the server rejected the path filter; path-scoped search needs Qdrant %s or later with a prefix keyword index on file_path)", opts.PathPrefix, err, qdrantMinPrefixVersion)
+		}
 		return nil, fmt.Errorf("failed to search: %w", err)
 	}
 
