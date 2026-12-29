@@ -45,8 +45,41 @@ func (m *IgnoreMatcher) manifestKey() string {
 	if m.policy != nil {
 		scope = m.policy.Scope()
 	}
-	raw, _ := json.Marshal([]any{ignoreManifestVersion, m.extraDirs, m.externalGitignore, scope})
+	settings := []any{ignoreManifestVersion, m.extraDirs, m.externalGitignore, scope}
+	// Old manifests with an external path need one prune, even if the
+	// current rules were already in place when this version was installed.
+	if m.externalGitignore != "" {
+		settings = append(settings, m.externalHash)
+	}
+	raw, _ := json.Marshal(settings)
 	return fmt.Sprintf("%x", sha256.Sum256(raw))
+}
+
+// refreshRuleFiles checks known files and both root names (which may have
+// appeared while stopped). Discovering new nested files needs a rescan.
+func (m *IgnoreMatcher) refreshRuleFiles(saved []IgnoreFileRecord) error {
+	root, err := os.OpenRoot(m.projectRoot)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+
+	missing := map[string]bool{".gitignore": true, ".grepaiignore": true}
+	for _, record := range saved {
+		if !isRuleFile(record.Path) || !filepath.IsLocal(filepath.FromSlash(record.Path)) {
+			return fmt.Errorf("invalid saved rule path %q", record.Path)
+		}
+		delete(missing, record.Path)
+	}
+	records := saved
+	if len(missing) > 0 {
+		records = append([]IgnoreFileRecord(nil), saved...)
+		for name := range missing {
+			records = append(records, IgnoreFileRecord{Path: name})
+		}
+		sortWalkOrder(records)
+	}
+	return m.setFiles(records, root)
 }
 
 // loadIgnoreManifest returns the saved records and the settings key they
@@ -283,7 +316,7 @@ func (m *IgnoreMatcher) ReloadRuleFile(rel string) (bool, error) {
 		records = append(records, IgnoreFileRecord{Path: rel, Content: content})
 	}
 	sortWalkOrder(records)
-	if err := m.setFiles(records); err != nil {
+	if err := m.setFiles(records, nil); err != nil {
 		return false, err
 	}
 	if err := saveIgnoreManifest(m.projectRoot, m.manifestKey(), records); err != nil {

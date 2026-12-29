@@ -1300,32 +1300,9 @@ func watchProjectWithEventObserverAndFence(ctx context.Context, projectRoot stri
 	} else {
 		// No scan. State what this start cannot know, then replay only the
 		// changes the journal names.
-		scopeKnown := idx.Coverage().HasGap(indexer.GapScopeChanged)
-		if err := idx.RecordRestart(); err != nil {
+		if err := recordWatchRestart(startupCtx, projectRoot, idx, ignoreMatcher, symbolStore, tracedLanguages); err != nil {
+			abortStores = isFatalWatcherError(err)
 			return err
-		}
-		if ignoreMatcher.SavedRulesStale() {
-			if err := idx.AddCoverageGap(indexer.GapIgnoreRulesChanged, "ignore settings changed since the rule files were saved"); err != nil {
-				return err
-			}
-		}
-		if !scopeKnown && idx.Coverage().HasGap(indexer.GapScopeChanged) {
-			removed, err := idx.PruneExcluded(func(path string) error {
-				if err := idx.RemoveFile(startupCtx, path); err != nil {
-					return err
-				}
-				if isTracedLanguage(strings.ToLower(filepath.Ext(path)), tracedLanguages) {
-					return symbolStore.DeleteFile(startupCtx, path)
-				}
-				return nil
-			})
-			if err != nil {
-				abortStores = isFatalWatcherError(err)
-				return fmt.Errorf("remove excluded files of %s: %w", projectRoot, err)
-			}
-			if removed > 0 {
-				log.Printf("Removed %d indexed file(s) the current rules exclude", removed)
-			}
 		}
 		pending := idx.PendingPaths()
 		var lastConfigWrite time.Time
@@ -3609,7 +3586,12 @@ func initializeWorkspaceRuntimeMode(ctx context.Context, ws *config.Workspace, p
 	}
 
 	if !rebuild {
-		if err := recordWorkspaceRestart(ctx, runtime, ignoreMatcher, auxiliaryGaps); err != nil {
+		if len(auxiliaryGaps) > 0 {
+			if err := idx.AddCoverageGap(indexer.GapAuxIndexMissing, strings.Join(auxiliaryGaps, ", ")); err != nil {
+				return nil, nil, err
+			}
+		}
+		if err := recordWatchRestart(ctx, project.Name, idx, ignoreMatcher, symbolStore, tracedLanguages); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -3649,47 +3631,37 @@ func initializeWorkspaceRuntimeMode(ctx context.Context, ws *config.Workspace, p
 	return runtime, w, nil
 }
 
-// recordWorkspaceRestart writes what a start without a rescan knows it does
-// not know: the unobserved window, changed scan settings, missing auxiliary
-// indexes. A changed scope also drops the indexed files the current rules and
-// path policy exclude, decided from the saved snapshot (no file is read): an
-// excluded file must not stay searchable until someone rescans.
-func recordWorkspaceRestart(ctx context.Context, r *workspaceProjectRuntime, ignoreMatcher *indexer.IgnoreMatcher, auxiliaryGaps []string) error {
-	scopeKnown := r.idx.Coverage().HasGap(indexer.GapScopeChanged)
-	if err := r.idx.RecordRestart(); err != nil {
+// A coverage gap survives until a rescan. Each later rule change still
+// needs pruning, even when an earlier change already recorded the gap.
+func recordWatchRestart(ctx context.Context, project string, idx *indexer.Indexer, matcher *indexer.IgnoreMatcher, symbols *trace.GOBSymbolStore, languages []string) error {
+	scopeKnown := idx.Coverage().HasGap(indexer.GapScopeChanged)
+	if err := idx.RecordRestart(); err != nil {
 		return err
 	}
-	if ignoreMatcher.SavedRulesStale() {
-		if err := r.idx.AddCoverageGap(indexer.GapIgnoreRulesChanged, "ignore settings changed since the rule files were saved"); err != nil {
+	if matcher.SavedRulesStale() {
+		if err := idx.AddCoverageGap(indexer.GapIgnoreRulesChanged, "ignore rules changed; newly included files need an explicit rescan"); err != nil {
 			return err
 		}
-	}
-	if len(auxiliaryGaps) > 0 {
-		if err := r.idx.AddCoverageGap(indexer.GapAuxIndexMissing, strings.Join(auxiliaryGaps, ", ")); err != nil {
-			return err
-		}
-	}
-	if scopeKnown || !r.idx.Coverage().HasGap(indexer.GapScopeChanged) {
+	} else if scopeKnown || !idx.Coverage().HasGap(indexer.GapScopeChanged) {
 		return nil
 	}
-	removed, err := r.idx.PruneExcluded(func(path string) error {
-		if err := r.idx.RemoveFile(ctx, path); err != nil {
-			return err
-		}
-		if isTracedLanguage(strings.ToLower(filepath.Ext(path)), r.tracedLanguages) {
-			return r.symbolStore.DeleteFile(ctx, path)
-		}
-		return nil
-	})
+
+	removed, err := idx.PruneExcluded(indexRemover(ctx, idx, symbols, nil, nil, languages))
 	if err != nil {
-		return fmt.Errorf("remove excluded files of %s: %w", r.project.Name, err)
+		return fmt.Errorf("remove excluded files of %s: %w", project, err)
 	}
 	if removed > 0 {
-		log.Printf("[%s] removed %d indexed file(s) the current rules exclude", r.project.Name, removed)
-		if err := r.symbolStore.Persist(ctx); err != nil {
+		if err := symbols.Persist(ctx); err != nil {
 			return err
 		}
-		return r.idx.PersistScanSnapshot(ctx, true)
+		if err := idx.PersistScanSnapshot(ctx, true); err != nil {
+			return err
+		}
+		log.Printf("[%s] removed %d indexed file(s) the current rules exclude", project, removed)
+	}
+	// Keep the old manifest on failure so the next start retries the prune.
+	if matcher.SavedRulesStale() {
+		return matcher.SaveRuleFiles()
 	}
 	return nil
 }
@@ -3739,6 +3711,13 @@ func (p *projectPrefixStore) toRelSlash(absPath string) string {
 	return filepath.ToSlash(rel)
 }
 
+func prefixedChunkID(prefixedPath, id string) string {
+	if idx := strings.LastIndex(id, "_"); idx >= 0 {
+		return prefixedPath + id[idx:]
+	}
+	return id
+}
+
 func (p *projectPrefixStore) SaveChunks(ctx context.Context, chunks []store.Chunk) error {
 	if len(chunks) > 0 {
 		defer p.markMutation()
@@ -3749,11 +3728,7 @@ func (p *projectPrefixStore) SaveChunks(ctx context.Context, chunks []store.Chun
 		relPath := p.toRelSlash(c.FilePath)
 		prefixedPath := p.getPrefix() + "/" + relPath
 		prefixedChunks[i].FilePath = prefixedPath
-		// Also update the chunk ID to include project prefix
-		// Original ID format is "filePath_index", we need to replace the filePath part
-		if idx := strings.LastIndex(c.ID, "_"); idx >= 0 {
-			prefixedChunks[i].ID = prefixedPath + c.ID[idx:]
-		}
+		prefixedChunks[i].ID = prefixedChunkID(prefixedPath, c.ID)
 	}
 	return p.store.SaveChunks(ctx, prefixedChunks)
 }
@@ -3790,6 +3765,14 @@ func (p *projectPrefixStore) GetDocument(ctx context.Context, filePath string) (
 func (p *projectPrefixStore) SaveDocument(ctx context.Context, doc store.Document) error {
 	defer p.markMutation()
 	doc.Path = p.getPrefix() + "/" + p.toRelSlash(doc.Path)
+	// Stores that delete via the document need the exact IDs SaveChunks used.
+	if len(doc.ChunkIDs) > 0 {
+		ids := make([]string, len(doc.ChunkIDs))
+		for i, id := range doc.ChunkIDs {
+			ids[i] = prefixedChunkID(doc.Path, id)
+		}
+		doc.ChunkIDs = ids
+	}
 	return p.store.SaveDocument(ctx, doc)
 }
 

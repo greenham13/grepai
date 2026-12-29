@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"bufio"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log"
@@ -77,6 +78,7 @@ type IgnoreMatcher struct {
 	allRecords        []IgnoreFileRecord
 	savedRulesStale   bool
 	externalGitignore string
+	externalHash      [sha256.Size]byte
 }
 
 func NewIgnoreMatcher(projectRoot string, extraIgnore []string, externalGitignore string) (*IgnoreMatcher, error) {
@@ -88,7 +90,7 @@ func NewIgnoreMatcher(projectRoot string, extraIgnore []string, externalGitignor
 	if err != nil {
 		return nil, err
 	}
-	if err := m.setFiles(records); err != nil {
+	if err := m.setFiles(records, nil); err != nil {
 		return nil, err
 	}
 	return m, nil
@@ -99,11 +101,8 @@ func NewIgnoreMatcher(projectRoot string, extraIgnore []string, externalGitignor
 // explicit build may do.
 var ErrIgnoreRulesNotSaved = errors.New("ignore rules were never saved for this project")
 
-// NewSavedIgnoreMatcher builds the matcher from the rule files saved by the
-// last explicit build or live rule change. It never lists the tree and never
-// runs git: without saved rules it returns ErrIgnoreRulesNotSaved. Rules saved
-// under different ignore settings are still loaded (they are filtered again
-// here) and SavedRulesStale reports the difference.
+// NewSavedIgnoreMatcher refreshes known rule files without listing the tree
+// or running git. The caller saves changes only after pruning succeeds.
 func NewSavedIgnoreMatcher(projectRoot string, extraIgnore []string, externalGitignore string) (*IgnoreMatcher, error) {
 	m, err := newIgnoreMatcherBase(projectRoot, extraIgnore, externalGitignore)
 	if err != nil {
@@ -113,16 +112,14 @@ func NewSavedIgnoreMatcher(projectRoot string, extraIgnore []string, externalGit
 	if !ok {
 		return nil, ErrIgnoreRulesNotSaved
 	}
-	if err := m.setFiles(records); err != nil {
+	if err := m.refreshRuleFiles(records); err != nil {
 		return nil, err
 	}
-	m.savedRulesStale = key != m.manifestKey()
+	m.savedRulesStale = key != m.manifestKey() || !equalRecords(records, m.allRecords)
 	return m, nil
 }
 
-// SavedRulesStale reports that the saved rule files were collected under
-// other ignore settings, so rule files in folders those settings pruned may
-// be missing.
+// SavedRulesStale reports changes to rule files or ignore settings since the last save.
 func (m *IgnoreMatcher) SavedRulesStale() bool { return m.savedRulesStale }
 
 // SaveRuleFiles saves the loaded rule files for later starts.
@@ -152,15 +149,16 @@ func newIgnoreMatcherBase(projectRoot string, extraIgnore []string, externalGiti
 	// Load external gitignore file if specified
 	if externalGitignore != "" {
 		expandedPath := expandTilde(externalGitignore)
-		gi, err := ignore.CompileIgnoreFile(expandedPath)
+		content, err := os.ReadFile(expandedPath)
 		if err != nil {
 			if os.IsNotExist(err) {
 				log.Printf("Warning: external gitignore file not found: %s", expandedPath)
 			} else {
-				log.Printf("Warning: failed to load external gitignore: %v", err)
+				return nil, fmt.Errorf("load external gitignore: %w", err)
 			}
 		} else {
-			m.externalMatcher = gi
+			m.externalHash = sha256.Sum256(content)
+			m.externalMatcher = ignore.CompileIgnoreLines(strings.Split(string(content), "\n")...)
 		}
 	}
 
@@ -243,9 +241,13 @@ func (m *IgnoreMatcher) configPrunesDir(rel string) bool {
 	return matchesPath(m.extraMatcher, rel, true)
 }
 
-// setFiles replaces the compiled rule files. Policy-excluded folders are
-// filtered here so a dynamic policy applies to saved records too.
-func (m *IgnoreMatcher) setFiles(records []IgnoreFileRecord) error {
+// setFiles replaces the compiled rules. On restart, refresh only the
+// allowed rule files, keeping excluded names for later settings changes.
+func (m *IgnoreMatcher) setFiles(records []IgnoreFileRecord, refresh *os.Root) error {
+	all := records
+	if refresh != nil {
+		all = make([]IgnoreFileRecord, 0, len(records))
+	}
 	var nested []nestedMatcher
 	var grepai []grepaiMatcher
 	var kept []IgnoreFileRecord
@@ -258,6 +260,18 @@ func (m *IgnoreMatcher) setFiles(records []IgnoreFileRecord) error {
 		skip, err := m.ruleFileExcluded(rel)
 		if err != nil {
 			return err
+		}
+		if refresh != nil {
+			if !skip {
+				record.Content, err = refresh.ReadFile(rel)
+				if errors.Is(err, os.ErrNotExist) {
+					continue
+				}
+				if err != nil {
+					return fmt.Errorf("refresh %s: %w", record.Path, err)
+				}
+			}
+			all = append(all, record)
 		}
 		if skip {
 			continue
@@ -299,7 +313,7 @@ func (m *IgnoreMatcher) setFiles(records []IgnoreFileRecord) error {
 	m.hasGrepaiNegations = hasNegations
 	m.hasRootNegations = hasRootNegations
 	m.files = kept
-	m.allRecords = records
+	m.allRecords = all
 	m.hardDirMu.Lock()
 	m.hardDirCache = nil
 	m.hardDirMu.Unlock()
