@@ -133,7 +133,21 @@ func CoveragePath(root string) string {
 // ReadCoverage reads a project's saved record without loading its index. A
 // missing record is an unbuilt project, unless a build by an older grepai
 // left its receipt in the scan snapshot: that project is built, and stale.
-func ReadCoverage(root string) (Coverage, error) {
+func ReadCoverage(root string) (result Coverage, resultErr error) {
+	// External readers know only what is durable. Entries remain pending
+	// until store/snapshot commit, even when applied in the live writer.
+	defer func() {
+		if resultErr != nil {
+			return
+		}
+		paths, err := readPendingPaths(root)
+		if err != nil {
+			result, resultErr = Coverage{}, err
+			return
+		}
+		result.Pending = len(paths)
+		result.State = coverageState(result.Built, result.Gaps, result.Pending)
+	}()
 	c, exists, err := readCoverageFile(root)
 	if err != nil || exists {
 		return c, err

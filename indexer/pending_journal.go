@@ -57,32 +57,53 @@ func pendingJournalPath(root string) string {
 
 func loadPendingJournal(root string) *pendingJournal {
 	j := &pendingJournal{path: pendingJournalPath(root), entries: make(map[string]pendingEntry), appendFile: appendDurable, syncDir: syncDir}
-	raw, err := os.ReadFile(j.path)
+	paths, err := readPendingPaths(root)
 	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			log.Printf("Warning: cannot read pending changes %s: %v", j.path, err)
-		}
-		return j
+		log.Printf("Warning: cannot read pending changes %s: %v", j.path, err)
+		// Only parsed bytes prove corruption; an I/O failure must not
+		// cause a later admission to replace unread existing entries.
+		j.repair = paths != nil
 	}
-	if len(raw) > 0 && raw[len(raw)-1] != '\n' {
-		j.repair = true
-	}
-	for _, line := range strings.Split(string(raw), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		// A torn last line (crash mid-append) does not unquote; the event it
-		// named falls inside the unobserved window the restart records.
-		p, err := strconv.Unquote(line)
-		if err != nil || p == "" {
-			j.repair = true
-			continue
-		}
+	for p := range paths {
 		j.gen++
 		j.entries[p] = pendingEntry{gen: j.gen}
 	}
 	return j
+}
+
+// readPendingPaths is the disk reader shared by startup and external coverage.
+// A single open reads either side of atomic replacement. An append may end in
+// a partial record: return the valid paths for startup repair, but also an
+// error so external coverage never reports a partial count as complete.
+func readPendingPaths(root string) (map[string]struct{}, error) {
+	path := pendingJournalPath(root)
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", path, err)
+	}
+	paths := make(map[string]struct{})
+	var parseErr error
+	if len(raw) > 0 && raw[len(raw)-1] != '\n' {
+		parseErr = fmt.Errorf("read %s: incomplete final pending record", path)
+	}
+	for n, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		p, err := strconv.Unquote(line)
+		if err != nil || p == "" {
+			if parseErr == nil {
+				parseErr = fmt.Errorf("read %s: invalid pending record at line %d", path, n+1)
+			}
+			continue
+		}
+		paths[p] = struct{}{}
+	}
+	return paths, parseErr
 }
 
 // appendDurable appends data and syncs it. A new file's folder entry is

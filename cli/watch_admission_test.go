@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -281,6 +282,18 @@ func TestBacklogBehindBusyWriterSurvivesRestart(t *testing.T) {
 	}
 	named := append(append([]string{}, changed...), removed...)
 	awaitSavedPending(t, root, named)
+	awaitGate(t, gate, "blocked live backlog")
+	plain := externalAdmissionStatus(t, root, "--no-ui")
+	if !strings.Contains(plain, "Coverage: stale\n") || !strings.Contains(plain, fmt.Sprintf("Coverage pending changes: %d\n", len(named))) {
+		t.Fatalf("external status hid durable backlog:\n%s", plain)
+	}
+	var external indexer.Coverage
+	if err := json.NewDecoder(strings.NewReader(externalAdmissionStatus(t, root, "--coverage-json"))).Decode(&external); err != nil {
+		t.Fatal(err)
+	}
+	if external.Pending != len(named) || external.State != indexer.CoverageStale {
+		t.Fatalf("external JSON hid backlog: %+v", external)
+	}
 	if done := gate.done(); done != 0 {
 		t.Fatalf("%d file(s) finished indexing; the journal must be complete before the first one", done)
 	}
@@ -324,6 +337,12 @@ func TestBacklogBehindBusyWriterSurvivesRestart(t *testing.T) {
 	}
 	if want := fmt.Sprintf("Replayed %d saved change(s); 0 still pending", len(named)); !strings.Contains(logged, want) {
 		t.Fatalf("restart did not replay exactly the named paths, want %q in:\n%s", want, logged)
+	}
+	if err := json.NewDecoder(strings.NewReader(externalAdmissionStatus(t, root, "--coverage-json"))).Decode(&external); err != nil {
+		t.Fatal(err)
+	}
+	if external.Pending != 0 || external.State != indexer.CoverageStale || !external.HasGap(indexer.GapUnobservedWindow) {
+		t.Fatalf("external restart coverage lost its gap or kept backlog: %+v", external)
 	}
 }
 
@@ -524,9 +543,18 @@ func TestJournalFailureIsDisclosedOrReturned(t *testing.T) {
 		if err := liveEventAdmission(r.idx)(event); err != nil {
 			t.Fatalf("disclosed failure must not stop the watcher: %v", err)
 		}
-		c, err := indexer.ReadCoverage(root)
-		if err != nil || !c.HasGap(indexer.GapUnobservedWindow) || c.State != indexer.CoverageStale {
-			t.Fatalf("journal failure not disclosed: %+v %v", c, err)
+		if _, err := indexer.ReadCoverage(root); err == nil {
+			t.Fatal("external coverage hid the unreadable journal")
+		}
+		// The admission failure must still have durably saved its gap,
+		// even though external status cannot count this broken journal.
+		raw, err := os.ReadFile(indexer.CoveragePath(root))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var c indexer.Coverage
+		if err := json.Unmarshal(raw, &c); err != nil || !c.HasGap(indexer.GapUnobservedWindow) || c.State != indexer.CoverageStale {
+			t.Fatalf("journal failure not disclosed in saved record: %+v %v", c, err)
 		}
 		// The writer still applies the change.
 		writeSource(t, root, "main.go", "package main\nfunc main() { println(1) }\n")
