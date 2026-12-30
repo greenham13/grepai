@@ -1256,6 +1256,7 @@ func watchProjectWithEventObserverAndFence(ctx context.Context, projectRoot stri
 	if len(tracedLanguages) == 0 {
 		tracedLanguages = config.DefaultConfig().Trace.EnabledLanguages
 	}
+	var replayPaths []string
 	if rebuild {
 		// The explicit build: walk, index, symbols, RPG, then the record.
 		// In multi-worktree mode callers pass isBackgroundChild=true for non-interactive output.
@@ -1304,9 +1305,20 @@ func watchProjectWithEventObserverAndFence(ctx context.Context, projectRoot stri
 			abortStores = isFatalWatcherError(err)
 			return err
 		}
-		pending := idx.PendingPaths()
+		replayPaths = idx.PendingPaths()
+	}
+
+	// replaySavedChanges rechecks exactly the paths the journal named when
+	// this start began. A live start registers the watcher first, so an edit
+	// made during a long replay is journaled and queued instead of missed.
+	replayed := false
+	replaySavedChanges := func() error {
+		if replayed {
+			return nil
+		}
+		replayed = true
 		var lastConfigWrite time.Time
-		for _, rel := range pending {
+		for _, rel := range replayPaths {
 			if err := startupCtx.Err(); err != nil {
 				return context.Cause(startupCtx)
 			}
@@ -1319,32 +1331,41 @@ func watchProjectWithEventObserverAndFence(ctx context.Context, projectRoot stri
 				return err
 			}
 		}
-		if len(pending) > 0 {
-			log.Printf("Replayed %d saved change(s); %d still pending", len(pending), len(idx.PendingPaths()))
+		if len(replayPaths) > 0 {
 			if err := symbolStore.Persist(startupCtx); err != nil {
 				log.Printf("Warning: failed to persist symbol index: %v", err)
 			}
 			if err := idx.PersistScanSnapshot(startupCtx, true); err != nil {
 				log.Printf("Warning: %v", err)
 			}
+			// Counted after the save: what is left is failed work plus
+			// changes accepted during the replay, which the writer takes next.
+			log.Printf("Replayed %d saved change(s); %d still pending", len(replayPaths), len(idx.PendingPaths()))
 		}
-	}
 
-	emitInitialStatsSnapshot(startupCtx, st, symbolStore, projectRoot, onStats)
+		emitInitialStatsSnapshot(startupCtx, st, symbolStore, projectRoot, onStats)
 
-	if err := st.Persist(startupCtx); err != nil {
-		log.Printf("Warning: failed to persist index: %v", err)
-	}
-	if cause := context.Cause(startupCtx); isFatalWatcherError(cause) {
-		return cause
-	}
-	if rpgStore != nil {
-		if err := rpgStore.Persist(startupCtx); err != nil {
-			log.Printf("Warning: failed to persist RPG graph: %v", err)
+		if err := st.Persist(startupCtx); err != nil {
+			log.Printf("Warning: failed to persist index: %v", err)
 		}
+		if cause := context.Cause(startupCtx); isFatalWatcherError(cause) {
+			return cause
+		}
+		if rpgStore != nil {
+			if err := rpgStore.Persist(startupCtx); err != nil {
+				log.Printf("Warning: failed to persist RPG graph: %v", err)
+			}
+		}
+		if cause := context.Cause(startupCtx); isFatalWatcherError(cause) {
+			return cause
+		}
+		return nil
 	}
-	if cause := context.Cause(startupCtx); isFatalWatcherError(cause) {
-		return cause
+	if rebuild {
+		// The build just covered every file; nothing is replayed.
+		if err := replaySavedChanges(); err != nil {
+			return err
+		}
 	}
 	// Initialize watcher
 	if len(startupWiring) > 0 && startupWiring[0].beforeWatcherRegistration != nil {
@@ -1355,8 +1376,11 @@ func watchProjectWithEventObserverAndFence(ctx context.Context, projectRoot stri
 	}
 	// Without live watching the index changes only through an explicit
 	// rescan. That is recorded and the session stays up; it is not retried
-	// by scanning.
+	// by scanning. Saved changes are still replayed.
 	unwatched := func(cause error) error {
+		if err := replaySavedChanges(); err != nil {
+			return err
+		}
 		if err := idx.AddCoverageGap(indexer.GapNoLiveWatch, cause.Error()); err != nil {
 			return err
 		}
@@ -1370,6 +1394,7 @@ func watchProjectWithEventObserverAndFence(ctx context.Context, projectRoot stri
 		abortStores = isFatalWatcherError(err)
 		return fmt.Errorf("failed to initialize watcher for %s: %w", projectRoot, err)
 	}
+	w.SetAdmission(liveEventAdmission(idx))
 	abortWatcherClose := false
 	defer func() {
 		if !abortWatcherClose {
@@ -1402,6 +1427,13 @@ func watchProjectWithEventObserverAndFence(ctx context.Context, projectRoot stri
 		return fmt.Errorf("watcher failed before event admission for %s: %w", projectRoot, errWatchMutationAdmissionClosed)
 	}
 	defer mutationFence.removeWatcher(w)
+	if err := replaySavedChanges(); err != nil {
+		if abortStores {
+			abortWatcherClose = true
+			w.Abort()
+		}
+		return err
+	}
 	closeLive, err := fileutil.AcquireLiveWatchLock(projectRoot)
 	if err != nil {
 		return fmt.Errorf("publish live watch for %s: %w", projectRoot, err)
@@ -2533,12 +2565,16 @@ func handleFileEvent(ctx context.Context, idx *indexer.Indexer, scanner *indexer
 		return &watcher.FatalError{Operation: "check queued file policy", Path: event.Path, Cause: err}
 	}
 	if !allowed {
+		// The rules exclude it now; the rule change itself pruned the index.
+		idx.DismissPending(event.Path)
 		return nil
 	}
-	// Journal the path before the index is touched. It stays journaled until
-	// its result is durably saved, so a crash or a failed embed replays this
-	// one path at the next start instead of needing a scan to find it.
-	if err := idx.JournalPending(event.Path); err != nil {
+	// The watcher journaled the path when it accepted the event. The token
+	// is taken before the file is read: if a later event names the path
+	// while this one is being indexed, this completion does not clear it. A
+	// path nobody journaled yet (a replay) is journaled here.
+	token, err := idx.BeginPending(event.Path)
+	if err != nil {
 		log.Printf("Warning: %v", err)
 		if gapErr := idx.AddCoverageGap(indexer.GapUnobservedWindow, "a live change could not be journaled: "+err.Error()); gapErr != nil {
 			log.Printf("Warning: %v", gapErr)
@@ -2547,7 +2583,7 @@ func handleFileEvent(ctx context.Context, idx *indexer.Indexer, scanner *indexer
 	applied := false
 	defer func() {
 		if applied {
-			idx.ResolvePending(event.Path)
+			idx.ResolvePending(event.Path, token)
 		}
 		if eventErr == nil {
 			persistScanSnapshot(ctx, idx, false)
@@ -3602,6 +3638,7 @@ func initializeWorkspaceRuntimeMode(ctx context.Context, ws *config.Workspace, p
 		watchErr = watcher.ErrLiveWatchUnsupported
 	} else {
 		w = watcher.NewWatcherWithBackend(project.Path, ignoreMatcher, projectCfg.Watch.DebounceMs, backend)
+		w.SetAdmission(liveEventAdmission(idx))
 		if rebuild {
 			watchErr = w.StartWithWalk(ctx)
 		} else {

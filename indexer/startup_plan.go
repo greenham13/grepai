@@ -128,10 +128,30 @@ func (idx *Indexer) ApplyDirRemoval(dir string, remove func(path string) error) 
 	} else if !errors.Is(err, os.ErrNotExist) {
 		uncertain = append(uncertain, fmt.Sprintf("%s could not be checked: %v", filepath.ToSlash(dir), err))
 	}
-	for _, rel := range idx.indexedPathsUnder(dir) {
+	// Kept paths were journaled when the folder event was accepted. They are
+	// resolved only once the gap that discloses them is saved.
+	keptTokens := make(map[string]PendingToken)
+	for _, known := range idx.knownPathsUnder(dir) {
+		rel := known.path
+		// Taken before the path is checked, so an event that names it from
+		// here on keeps it pending.
+		token, journalErr := idx.BeginPending(rel)
+		if journalErr != nil {
+			// Without the journal a crash mid-removal would leave the entry
+			// with nothing to replay it; keep it and disclose it instead.
+			result.Kept = append(result.Kept, rel)
+			uncertain = append(uncertain, fmt.Sprintf("%s could not be journaled: %v", filepath.ToSlash(rel), journalErr))
+			continue
+		}
 		_, err := os.Lstat(filepath.Join(idx.root, rel))
+		if !known.indexed && !errors.Is(err, os.ErrNotExist) {
+			// Journaled but never indexed (being retried): nothing to keep
+			// or drop here. It stays pending for its own replay.
+			continue
+		}
 		if err == nil {
 			result.Kept = append(result.Kept, rel)
+			keptTokens[rel] = token
 			uncertain = append(uncertain, filepath.ToSlash(rel)+" still exists")
 			continue
 		}
@@ -139,14 +159,8 @@ func (idx *Indexer) ApplyDirRemoval(dir string, remove func(path string) error) 
 		// errors leave the entry in place.
 		if !errors.Is(err, os.ErrNotExist) {
 			result.Kept = append(result.Kept, rel)
+			keptTokens[rel] = token
 			uncertain = append(uncertain, fmt.Sprintf("%s could not be checked: %v", filepath.ToSlash(rel), err))
-			continue
-		}
-		if err := idx.JournalPending(rel); err != nil {
-			// Without the journal a crash mid-removal would leave the entry
-			// with nothing to replay it; keep it and disclose it instead.
-			result.Kept = append(result.Kept, rel)
-			uncertain = append(uncertain, fmt.Sprintf("%s could not be journaled: %v", filepath.ToSlash(rel), err))
 			continue
 		}
 		if err := remove(rel); err != nil {
@@ -156,7 +170,7 @@ func (idx *Indexer) ApplyDirRemoval(dir string, remove func(path string) error) 
 			}
 			continue
 		}
-		idx.ResolvePending(rel)
+		idx.ResolvePending(rel, token)
 		result.Removed++
 	}
 	if len(uncertain) > 0 {
@@ -165,28 +179,49 @@ func (idx *Indexer) ApplyDirRemoval(dir string, remove func(path string) error) 
 			listed = append(listed[:maxGapDetailPaths:maxGapDetailPaths], fmt.Sprintf("and %d more", len(uncertain)-maxGapDetailPaths))
 		}
 		detail := fmt.Sprintf("%s was removed or moved out while watching; kept index entries not proven gone: %s", filepath.ToSlash(dir), strings.Join(listed, "; "))
-		if err := idx.AddCoverageGap(GapRemovedDirUnverified, detail); err != nil && firstErr == nil {
-			firstErr = err
+		if err := idx.AddCoverageGap(GapRemovedDirUnverified, detail); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			return result, firstErr
 		}
+	}
+	for rel, token := range keptTokens {
+		idx.ResolvePending(rel, token)
 	}
 	return result, firstErr
 }
 
-// indexedPathsUnder lists the snapshot's paths inside dir, sorted.
-func (idx *Indexer) indexedPathsUnder(dir string) []string {
+type knownPath struct {
+	path string
+	// indexed: the snapshot holds it. Otherwise it is only journaled.
+	indexed bool
+}
+
+// knownPathsUnder lists, sorted, the paths inside dir that the snapshot or
+// the pending journal names. It reads memory only; no folder is listed.
+func (idx *Indexer) knownPathsUnder(dir string) []knownPath {
 	if idx.snapshot == nil {
 		return nil
 	}
-	prefix := filepath.Clean(dir) + string(filepath.Separator)
+	known := make(map[string]bool)
 	idx.snapshot.mu.Lock()
-	var paths []string
 	for p := range idx.snapshot.entries {
-		if strings.HasPrefix(p, prefix) {
-			paths = append(paths, p)
+		if underAnyDir(p, []string{dir}) {
+			known[p] = true
+		}
+	}
+	for _, p := range idx.pending.under(dir) {
+		if !known[p] {
+			known[p] = false
 		}
 	}
 	idx.snapshot.mu.Unlock()
-	sort.Strings(paths)
+	paths := make([]knownPath, 0, len(known))
+	for p, indexed := range known {
+		paths = append(paths, knownPath{path: p, indexed: indexed})
+	}
+	sort.Slice(paths, func(i, j int) bool { return paths[i].path < paths[j].path })
 	return paths
 }
 
@@ -207,7 +242,15 @@ func (idx *Indexer) ReconcilePaths(ctx context.Context, paths []string, apply fu
 		}
 		rel := rel
 		failedBefore := stats.FilesFailed
+		var token PendingToken
 		err := apply(func() error {
+			// Taken on the writer, before the file is read: a live event
+			// that names the path from here on keeps it pending.
+			var journalErr error
+			if token, journalErr = idx.BeginPending(rel); journalErr != nil {
+				// The path is still rechecked; it just has no entry to clear.
+				log.Printf("Warning: %v", journalErr)
+			}
 			keep, err := idx.scanner.ShouldIndexChecked(rel)
 			if err != nil {
 				return err
@@ -236,7 +279,7 @@ func (idx *Indexer) ReconcilePaths(ctx context.Context, paths []string, apply fu
 			return nil, err
 		}
 		if stats.FilesFailed == failedBefore {
-			idx.ResolvePending(rel)
+			idx.ResolvePending(rel, token)
 		}
 	}
 	stats.Duration = time.Since(start)

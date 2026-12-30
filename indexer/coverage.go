@@ -70,7 +70,8 @@ type Coverage struct {
 	BuiltAt time.Time     `json:"built_at"`
 	Scope   string        `json:"scope,omitempty"`
 	// Pending counts journaled changes whose index update has not been
-	// applied (a failed embed, or entries a crash left behind).
+	// applied (accepted and waiting for the writer, a failed embed, or
+	// entries a crash left behind).
 	Pending int `json:"pending"`
 	// StoreMembership is always "unverified": no backend offers a generation
 	// receipt, and listing the store to compare is a scan.

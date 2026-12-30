@@ -274,10 +274,14 @@ func TestPendingEntrySurvivesCrashBeforeDurableSave(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	token, err := live.BeginPending("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := live.IndexFile(context.Background(), *file); err != nil {
 		t.Fatal(err)
 	}
-	live.ResolvePending("main.go")
+	live.ResolvePending("main.go", token)
 	// Crash here: the snapshot was never saved.
 	crashed := restartOnce(t, root, st, nil)
 	if crashed.plan.Kind != StartupPaths || len(crashed.plan.Paths) != 1 {
@@ -298,12 +302,13 @@ func TestPendingCommitKeepsEntryJournaledAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	j := loadPendingJournal(root)
-	if err := j.add("a.go"); err != nil {
+	token, err := j.begin("a.go")
+	if err != nil {
 		t.Fatal(err)
 	}
-	j.resolve("a.go")
+	j.resolve("a.go", token)
 	captured := j.resolved()
-	if err := j.add("a.go"); err != nil { // a second event before the save finished
+	if err := j.admit([]string{"a.go"}); err != nil { // a second event before the save finished
 		t.Fatal(err)
 	}
 	if err := j.commit(captured); err != nil {

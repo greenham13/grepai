@@ -15,20 +15,40 @@ import (
 	"github.com/yoanbernabeu/grepai/config"
 )
 
+// PendingToken names one admission generation of a journaled path. The zero
+// value matches nothing.
+type PendingToken uint64
+
+type pendingEntry struct {
+	// gen changes each time the path is admitted again.
+	gen uint64
+	// resolved is the sequence at which the update was applied; 0 means
+	// unresolved. It keeps a commit from clearing an entry that was admitted
+	// or resolved again after the snapshot it belongs to was captured.
+	resolved uint64
+}
+
 // pendingJournal is the write-ahead list of paths a live event named whose
-// index update is not yet durable. A path is appended before its file is
-// indexed and leaves the file only after the scan snapshot holding its result
-// (and the store behind it) was saved. A crash in between leaves the path
-// here, and the next start rechecks exactly these paths: no scan is needed to
-// find them.
+// index update is not yet durable. A path is appended, and synced, when the
+// watcher accepts its event: before it waits in any queue. It leaves the file
+// only after the scan snapshot holding its result (and the store behind it)
+// was saved. A crash in between leaves the path here, and the next start
+// rechecks exactly these paths: no scan is needed to find them.
 type pendingJournal struct {
-	mu   sync.Mutex
-	path string
-	// entries maps a path to the sequence at which it was resolved; 0 means
-	// unresolved. The sequence keeps a commit from clearing an entry that was
-	// journaled again after the snapshot it belongs to was captured.
-	entries map[string]uint64
+	mu      sync.Mutex
+	path    string
+	entries map[string]pendingEntry
+	gen     uint64
 	seq     uint64
+	// repair: the file may end in a torn line. The next write replaces the
+	// whole file, so no new line is glued to the torn one.
+	repair bool
+	// appendFile and syncDir are test seams for the durable writes.
+	appendFile func(path string, data []byte) error
+	syncDir    func(dir string) error
+	// beforeCapture is a test seam: it runs before admitUnder reads the
+	// entries, while the caller still holds the snapshot lock.
+	beforeCapture func()
 }
 
 func pendingJournalPath(root string) string {
@@ -36,66 +56,199 @@ func pendingJournalPath(root string) string {
 }
 
 func loadPendingJournal(root string) *pendingJournal {
-	j := &pendingJournal{path: pendingJournalPath(root), entries: make(map[string]uint64)}
-	f, err := os.Open(j.path)
+	j := &pendingJournal{path: pendingJournalPath(root), entries: make(map[string]pendingEntry), appendFile: appendDurable, syncDir: syncDir}
+	raw, err := os.ReadFile(j.path)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			log.Printf("Warning: cannot read pending changes %s: %v", j.path, err)
 		}
 		return j
 	}
-	defer f.Close()
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
+	if len(raw) > 0 && raw[len(raw)-1] != '\n' {
+		j.repair = true
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}
 		// A torn last line (crash mid-append) does not unquote; the event it
 		// named falls inside the unobserved window the restart records.
-		if p, err := strconv.Unquote(line); err == nil && p != "" {
-			j.entries[p] = 0
+		p, err := strconv.Unquote(line)
+		if err != nil || p == "" {
+			j.repair = true
+			continue
 		}
-	}
-	if err := scanner.Err(); err != nil {
-		log.Printf("Warning: cannot read pending changes %s: %v", j.path, err)
+		j.gen++
+		j.entries[p] = pendingEntry{gen: j.gen}
 	}
 	return j
 }
 
-// add journals a path before its index update starts.
-func (j *pendingJournal) add(path string) error {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	if _, known := j.entries[path]; known {
-		// Already on disk; only its resolution is withdrawn.
-		j.entries[path] = 0
-		return nil
-	}
-	f, err := os.OpenFile(j.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+// appendDurable appends data and syncs it. A new file's folder entry is
+// synced too, or a power loss could drop the whole file.
+func appendDurable(path string, data []byte) error {
+	_, statErr := os.Lstat(path)
+	created := errors.Is(statErr, os.ErrNotExist)
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 	if err != nil {
 		return err
 	}
-	if _, err := f.WriteString(strconv.Quote(path) + "\n"); err != nil {
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
 		_ = f.Close()
 		return err
 	}
 	if err := f.Close(); err != nil {
 		return err
 	}
-	j.entries[path] = 0
+	if created {
+		return syncDir(filepath.Dir(path))
+	}
 	return nil
 }
 
-// resolve marks a path's index update as applied in memory. It stays in the
-// file until commit.
-func (j *pendingJournal) resolve(path string) {
+// admit journals paths an accepted event named. Every path gets a new
+// generation and loses its resolution, so a completion that started earlier
+// cannot clear it. Paths not yet in the file are written in one synced
+// append. On error those paths are not journaled; known paths keep their new
+// generation.
+func (j *pendingJournal) admit(paths []string) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if _, known := j.entries[path]; known {
+	return j.admitLocked(paths)
+}
+
+// admitUnder admits paths plus every entry already journaled inside one of
+// dirs, in one step. The caller holds the snapshot lock, so no completion
+// can be committed between its snapshot read and this one.
+func (j *pendingJournal) admitUnder(paths, dirs []string) error {
+	if j.beforeCapture != nil {
+		j.beforeCapture()
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	for p := range j.entries {
+		if underAnyDir(p, dirs) {
+			paths = append(paths, p)
+		}
+	}
+	return j.admitLocked(paths)
+}
+
+// under lists the journaled paths inside dir.
+func (j *pendingJournal) under(dir string) []string {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	var paths []string
+	for p := range j.entries {
+		if underAnyDir(p, []string{dir}) {
+			paths = append(paths, p)
+		}
+	}
+	return paths
+}
+
+func underAnyDir(path string, dirs []string) bool {
+	for _, dir := range dirs {
+		if strings.HasPrefix(path, filepath.Clean(dir)+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+
+func (j *pendingJournal) admitLocked(paths []string) error {
+	var fresh []string
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		j.gen++
+		if _, known := j.entries[p]; known {
+			j.entries[p] = pendingEntry{gen: j.gen}
+			continue
+		}
+		fresh = append(fresh, p)
+		// Claimed now so a repeat inside this batch is not written twice;
+		// withdrawn below if the write fails.
+		j.entries[p] = pendingEntry{gen: j.gen}
+	}
+	if len(fresh) == 0 {
+		return nil
+	}
+	var err error
+	if j.repair {
+		if err = j.rewriteLocked(); err == nil {
+			j.repair = false
+		}
+	} else {
+		var data strings.Builder
+		for _, p := range fresh {
+			data.WriteString(strconv.Quote(p))
+			data.WriteByte('\n')
+		}
+		if err = j.appendFile(j.path, []byte(data.String())); err != nil {
+			// Part of the append may be on disk.
+			j.repair = true
+		}
+	}
+	if err != nil {
+		for _, p := range fresh {
+			delete(j.entries, p)
+		}
+		return err
+	}
+	return nil
+}
+
+// begin is called by the writer before it reads the path. It returns the
+// generation the coming result will cover and withdraws any earlier
+// resolution. A path no event admitted (a replay, or an admission whose
+// journal write failed) is journaled here.
+func (j *pendingJournal) begin(path string) (PendingToken, error) {
+	j.mu.Lock()
+	if entry, known := j.entries[path]; known {
+		entry.resolved = 0
+		j.entries[path] = entry
+		j.mu.Unlock()
+		return PendingToken(entry.gen), nil
+	}
+	j.mu.Unlock()
+	if err := j.admit([]string{path}); err != nil {
+		return 0, err
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return PendingToken(j.entries[path].gen), nil
+}
+
+// resolve marks a path's index update as applied in memory, unless the path
+// was admitted again after token was taken. It stays in the file until commit.
+func (j *pendingJournal) resolve(path string, token PendingToken) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	entry, known := j.entries[path]
+	if !known || token == 0 || entry.gen != uint64(token) {
+		return
+	}
+	j.seq++
+	entry.resolved = j.seq
+	j.entries[path] = entry
+}
+
+// dismiss resolves a path at its current generation without journaling it:
+// the writer decided there is nothing to apply (the rules exclude it now).
+func (j *pendingJournal) dismiss(path string) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if entry, known := j.entries[path]; known {
 		j.seq++
-		j.entries[path] = j.seq
+		entry.resolved = j.seq
+		j.entries[path] = entry
 	}
 }
 
@@ -105,12 +258,12 @@ func (j *pendingJournal) resolved() map[string]uint64 {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	var out map[string]uint64
-	for p, seq := range j.entries {
-		if seq != 0 {
+	for p, entry := range j.entries {
+		if entry.resolved != 0 {
 			if out == nil {
 				out = make(map[string]uint64)
 			}
-			out[p] = seq
+			out[p] = entry.resolved
 		}
 	}
 	return out
@@ -126,7 +279,7 @@ func (j *pendingJournal) commit(resolved map[string]uint64) error {
 	defer j.mu.Unlock()
 	dropped := false
 	for p, seq := range resolved {
-		if j.entries[p] == seq {
+		if entry, known := j.entries[p]; known && entry.resolved == seq {
 			delete(j.entries, p)
 			dropped = true
 		}
@@ -142,6 +295,7 @@ func (j *pendingJournal) rewriteLocked() error {
 		if err := os.Remove(j.path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
+		j.repair = false
 		return nil
 	}
 	paths := make([]string, 0, len(j.entries))
@@ -172,7 +326,17 @@ func (j *pendingJournal) rewriteLocked() error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	return os.Rename(f.Name(), j.path)
+	if err := os.Rename(f.Name(), j.path); err != nil {
+		return err
+	}
+	// The replacement is durable only once the folder entry is. Until then
+	// the next write must replace and sync again.
+	if err := j.syncDir(filepath.Dir(j.path)); err != nil {
+		j.repair = true
+		return err
+	}
+	j.repair = false
+	return nil
 }
 
 // seed adds paths carried over from an older build's journal and writes the
@@ -186,7 +350,8 @@ func (j *pendingJournal) seed(paths []string) error {
 	added := false
 	for _, p := range paths {
 		if _, known := j.entries[p]; !known {
-			j.entries[p] = 0
+			j.gen++
+			j.entries[p] = pendingEntry{gen: j.gen}
 			added = true
 		}
 	}
@@ -209,33 +374,83 @@ func (j *pendingJournal) list() []string {
 }
 
 // unresolved counts the paths whose index update has not been applied: an
-// event still being handled, a failed embed, or entries left by a crash. A
+// event waiting for or held by the writer, a failed embed, or entries left
+// by a crash. A
 // path that was applied and only waits for the next snapshot save is not
 // counted: the index already holds it.
 func (j *pendingJournal) unresolved() int {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	n := 0
-	for _, seq := range j.entries {
-		if seq == 0 {
+	for _, entry := range j.entries {
+		if entry.resolved == 0 {
 			n++
 		}
 	}
 	return n
 }
 
-// JournalPending records that a live event named this path, before the index
-// is touched. The path stays journaled until its result is durably saved.
+// JournalPending records that an accepted live event named this path. The
+// path stays journaled until its result is durably saved.
 func (idx *Indexer) JournalPending(path string) error {
-	if err := idx.pending.add(path); err != nil {
-		return fmt.Errorf("journal pending change %s: %w", path, err)
+	return idx.JournalPendingBatch([]string{path})
+}
+
+// JournalPendingBatch journals every path of one admission batch with a
+// single synced write. It must return before any of them waits in a queue.
+func (idx *Indexer) JournalPendingBatch(paths []string) error {
+	if err := idx.pending.admit(paths); err != nil {
+		return fmt.Errorf("journal %d pending change(s): %w", len(paths), err)
 	}
 	return nil
 }
 
+// JournalAccepted journals one admission batch: the named files, plus every
+// file known inside a removed folder. Known means indexed (the snapshot) or
+// already journaled: a file being indexed right now has left the snapshot
+// and is found only in the journal. Both are read and the batch is admitted
+// under the snapshot lock, the order a snapshot save uses, so a completion
+// cannot be saved and committed in between and clear a file unseen. Memory
+// only; no folder is listed.
+func (idx *Indexer) JournalAccepted(files, removedDirs []string) error {
+	if len(removedDirs) == 0 {
+		return idx.JournalPendingBatch(files)
+	}
+	idx.snapshot.mu.Lock()
+	defer idx.snapshot.mu.Unlock()
+	paths := append([]string{}, files...)
+	var indexed []string
+	for p := range idx.snapshot.entries {
+		if underAnyDir(p, removedDirs) {
+			indexed = append(indexed, p)
+		}
+	}
+	sort.Strings(indexed)
+	if err := idx.pending.admitUnder(append(paths, indexed...), removedDirs); err != nil {
+		return fmt.Errorf("journal pending change(s) for %d file(s) and %d removed folder(s): %w", len(files), len(removedDirs), err)
+	}
+	return nil
+}
+
+// BeginPending is called by the writer before it reads a path. The token it
+// returns resolves the path only if no later event names it meanwhile.
+func (idx *Indexer) BeginPending(path string) (PendingToken, error) {
+	token, err := idx.pending.begin(path)
+	if err != nil {
+		return 0, fmt.Errorf("journal pending change %s: %w", path, err)
+	}
+	return token, nil
+}
+
 // ResolvePending marks a journaled path as applied: indexed, removed, or
-// verified unchanged. It leaves the journal file with the next snapshot save.
-func (idx *Indexer) ResolvePending(path string) { idx.pending.resolve(path) }
+// verified unchanged. A path admitted again since token was taken stays
+// pending. It leaves the journal file with the next snapshot save.
+func (idx *Indexer) ResolvePending(path string, token PendingToken) {
+	idx.pending.resolve(path, token)
+}
+
+// DismissPending resolves a journaled path the writer has nothing to do for.
+func (idx *Indexer) DismissPending(path string) { idx.pending.dismiss(path) }
 
 // PendingPaths lists the journaled paths a start must recheck.
 func (idx *Indexer) PendingPaths() []string { return idx.pending.list() }

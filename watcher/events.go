@@ -30,7 +30,7 @@ func (w *Watcher) processEvents(ctx context.Context) {
 				}
 				return
 			}
-			if err := w.handleEvent(event); err != nil {
+			if err := w.handleEvents(event); err != nil {
 				w.publishFatal(err)
 				return
 			}
@@ -64,7 +64,61 @@ func (w *Watcher) publishFatal(err error) {
 	})
 }
 
+// maxAdmissionBatch bounds how many waiting filesystem events are admitted
+// with one durable write.
+const maxAdmissionBatch = 256
+
+// handleEvents takes first plus the events already waiting, records the
+// accepted ones with one admission call, then debounces them.
+func (w *Watcher) handleEvents(first fsnotify.Event) error {
+	var batch []FileEvent
+	err := w.collectEvent(first, &batch)
+drain:
+	for taken := 1; err == nil && taken < maxAdmissionBatch; taken++ {
+		select {
+		case event, ok := <-w.backendEvents:
+			if !ok {
+				// The next read reports the closed channel.
+				break drain
+			}
+			err = w.collectEvent(event, &batch)
+		default:
+			break drain
+		}
+	}
+	// Events accepted before a fatal one are still recorded.
+	if admitErr := w.admitEvents(batch); admitErr != nil {
+		return admitErr
+	}
+	return err
+}
+
 func (w *Watcher) handleEvent(event fsnotify.Event) error {
+	var batch []FileEvent
+	err := w.collectEvent(event, &batch)
+	if admitErr := w.admitEvents(batch); admitErr != nil {
+		return admitErr
+	}
+	return err
+}
+
+func (w *Watcher) admitEvents(batch []FileEvent) error {
+	if len(batch) == 0 {
+		return nil
+	}
+	if w.admit != nil {
+		if err := w.admit(batch); err != nil {
+			return &FatalError{Operation: "record accepted changes", Path: w.root, Cause: err}
+		}
+	}
+	for _, event := range batch {
+		w.debounceEvent(event)
+	}
+	return nil
+}
+
+// collectEvent appends the event the owner must hear about, if any.
+func (w *Watcher) collectEvent(event fsnotify.Event, batch *[]FileEvent) error {
 	relPath, err := w.relPath(w.root, event.Name)
 	if err != nil {
 		return &FatalError{Operation: "resolve filesystem event path", Path: event.Name, Cause: err}
@@ -78,7 +132,7 @@ func (w *Watcher) handleEvent(event fsnotify.Event) error {
 			// A removed or moved-out folder reports no event per file inside
 			// it. The owner gets this one named receipt and settles the
 			// indexed paths under it from its own saved record.
-			w.debounceEvent(FileEvent{Type: EventDirRemoved, Path: relPath})
+			*batch = append(*batch, FileEvent{Type: EventDirRemoved, Path: relPath})
 			return nil
 		}
 	}
@@ -92,7 +146,7 @@ func (w *Watcher) handleEvent(event fsnotify.Event) error {
 			return &FatalError{Operation: "stat created path", Path: event.Name, Cause: err}
 		}
 		if info.IsDir() {
-			return w.registerNamedDir(event.Name, relPath)
+			return w.registerNamedDir(event.Name, relPath, batch)
 		}
 	}
 
@@ -103,7 +157,7 @@ func (w *Watcher) handleEvent(event fsnotify.Event) error {
 	if !ignored && indexer.IsRuleFile(relPath) {
 		// Rule files are dot-named; they are the one kind that must not be
 		// dropped below, or a changed rule would never reach the index.
-		w.debounceEvent(FileEvent{Type: EventRules, Path: relPath})
+		*batch = append(*batch, FileEvent{Type: EventRules, Path: relPath})
 		return nil
 	}
 	if strings.HasPrefix(filepath.Base(relPath), ".") || ignored {
@@ -128,7 +182,7 @@ func (w *Watcher) handleEvent(event fsnotify.Event) error {
 	default:
 		return nil
 	}
-	w.debounceEvent(FileEvent{Type: evType, Path: relPath})
+	*batch = append(*batch, FileEvent{Type: evType, Path: relPath})
 	return nil
 }
 
@@ -136,7 +190,7 @@ func (w *Watcher) handleEvent(event fsnotify.Event) error {
 // not list it: whatever was already inside when the watch was added (a moved
 // or copied tree, `mkdir -p a/b`) was never reported by an event, and finding
 // it would be a scan. The owner is told the contents are unknown instead.
-func (w *Watcher) registerNamedDir(path, relPath string) error {
+func (w *Watcher) registerNamedDir(path, relPath string, batch *[]FileEvent) error {
 	skip, policyErr := w.ignore.ShouldSkipDirChecked(relPath)
 	if policyErr != nil {
 		return &FatalError{Operation: "check path policy", Path: path, Cause: policyErr}
@@ -151,7 +205,7 @@ func (w *Watcher) registerNamedDir(path, relPath string) error {
 		return &FatalError{Operation: "register new directory", Path: path, Cause: &RegistrationError{Operation: "add watch", Path: path, Cause: err}}
 	}
 	w.markDirsDirty()
-	w.debounceEvent(FileEvent{Type: EventDirUnobserved, Path: relPath})
+	*batch = append(*batch, FileEvent{Type: EventDirUnobserved, Path: relPath})
 	return nil
 }
 
@@ -187,16 +241,50 @@ func removalRank(t EventType) int {
 	}
 }
 
+// flush moves the debounced events to the ready queue. It never blocks on
+// the owner: one dispatcher goroutine hands ready events over, so a slow
+// owner costs memory for distinct paths only, not a goroutine per burst.
 func (w *Watcher) flush() {
+	if w.stopped() {
+		return
+	}
 	w.pendingMu.Lock()
-	events := make([]FileEvent, 0, len(w.pending))
-	for _, event := range w.pending {
-		events = append(events, event)
+	for path, event := range w.pending {
+		waiting, queued := w.ready[path]
+		if !queued {
+			w.readyOrder = append(w.readyOrder, path)
+		}
+		if !queued || removalRank(event.Type) >= removalRank(waiting.Type) {
+			w.ready[path] = event
+		}
 	}
 	w.pending = make(map[string]FileEvent)
 	w.pendingMu.Unlock()
+	w.dispatchOnce.Do(func() { go w.dispatch() })
+	select {
+	case w.wake <- struct{}{}:
+	default:
+	}
+}
 
-	for _, event := range events {
+func (w *Watcher) dispatch() {
+	for {
+		w.pendingMu.Lock()
+		if len(w.readyOrder) == 0 {
+			w.readyOrder = nil
+			w.pendingMu.Unlock()
+			select {
+			case <-w.done:
+				return
+			case <-w.wake:
+				continue
+			}
+		}
+		path := w.readyOrder[0]
+		w.readyOrder = w.readyOrder[1:]
+		event := w.ready[path]
+		delete(w.ready, path)
+		w.pendingMu.Unlock()
 		select {
 		case <-w.done:
 			return

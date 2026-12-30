@@ -71,10 +71,20 @@ type Watcher struct {
 
 	processingDone chan struct{}
 
-	// Debouncing state
-	pending   map[string]FileEvent
-	pendingMu sync.Mutex
-	timer     *time.Timer
+	// admit is the owner's durable record of accepted events. It runs on
+	// the event goroutine before an event waits anywhere.
+	admit func([]FileEvent) error
+
+	// Debouncing state. pending holds events inside the debounce window;
+	// ready holds debounced events the owner has not taken yet, one per
+	// path, in arrival order. Both are bounded by distinct paths.
+	pending      map[string]FileEvent
+	ready        map[string]FileEvent
+	readyOrder   []string
+	pendingMu    sync.Mutex
+	timer        *time.Timer
+	wake         chan struct{}
+	dispatchOnce sync.Once
 
 	// walkDir lists a tree to register its directories. Only an explicit
 	// build may use it.
@@ -119,6 +129,8 @@ func NewWatcherWithBackend(root string, ignore *indexer.IgnoreMatcher, debounceM
 		errors:           make(chan error, 1),
 		done:             make(chan struct{}),
 		pending:          make(map[string]FileEvent),
+		ready:            make(map[string]FileEvent),
+		wake:             make(chan struct{}, 1),
 		watched:          make(map[string]struct{}),
 	}
 	w.addWatch = func(path string) error {
@@ -139,6 +151,13 @@ func NewWatcherWithBackend(root string, ignore *indexer.IgnoreMatcher, debounceM
 	backend.subscribe(w)
 	return w
 }
+
+// SetAdmission installs the owner's durable record of accepted events. It
+// must be called before Start. admit receives each batch of accepted events
+// before any of them is debounced or queued and must not keep the slice. An
+// error stops the watcher with a fatal error: an event that could not be
+// recorded is never queued as if it were.
+func (w *Watcher) SetAdmission(admit func([]FileEvent) error) { w.admit = admit }
 
 // Start registers the directories saved by the last explicit build or live
 // session, one watch each, without listing the tree. Without a saved set it
